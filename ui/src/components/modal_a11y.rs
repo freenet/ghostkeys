@@ -17,6 +17,9 @@ pub fn use_modal_focus_and_escape(dialog_id: &'static str, on_close: EventHandle
         use wasm_bindgen::closure::Closure;
         use wasm_bindgen::JsCast;
 
+        type KeydownClosure = Closure<dyn FnMut(web_sys::KeyboardEvent)>;
+        type KeydownListenerSlot = Rc<RefCell<Option<KeydownClosure>>>;
+
         // Capture the triggering element before the dialog's `onmounted` moves focus.
         let opener: Option<web_sys::HtmlElement> = use_hook(|| {
             web_sys::window()
@@ -25,91 +28,89 @@ pub fn use_modal_focus_and_escape(dialog_id: &'static str, on_close: EventHandle
                 .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
         });
 
-        let listener_slot: Rc<RefCell<Option<Closure<dyn FnMut(web_sys::KeyboardEvent)>>>> =
-            use_hook(|| {
-                let slot: Rc<RefCell<Option<Closure<dyn FnMut(web_sys::KeyboardEvent)>>>> =
-                    Rc::new(RefCell::new(None));
-                let dialog_selector = format!(
-                    "#{dialog_id} button:not([disabled]), \
-                     #{dialog_id} a[href], \
-                     #{dialog_id} input:not([disabled]), \
-                     #{dialog_id} textarea:not([disabled]), \
-                     #{dialog_id} select:not([disabled]), \
-                     #{dialog_id} [tabindex]:not([tabindex=\"-1\"])"
-                );
-                let closure = Closure::wrap(Box::new(move |ev: web_sys::KeyboardEvent| {
-                    let key = ev.key();
-                    if key == "Escape" {
-                        ev.prevent_default();
-                        on_close.call(());
-                        return;
-                    }
-                    if key != "Tab" {
-                        return;
-                    }
-                    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-                        return;
-                    };
-                    let Some(dialog) = doc.get_element_by_id(dialog_id) else {
-                        return;
-                    };
-                    let Ok(nodes) = doc.query_selector_all(&dialog_selector) else {
-                        return;
-                    };
-                    let mut focusables: Vec<web_sys::HtmlElement> = Vec::new();
-                    for i in 0..nodes.length() {
-                        if let Some(node) = nodes.item(i) {
-                            if let Ok(el) = node.dyn_into::<web_sys::HtmlElement>() {
-                                focusables.push(el);
-                            }
-                        }
-                    }
-                    if focusables.is_empty() {
-                        ev.prevent_default();
-                        if let Ok(dlg) = dialog.dyn_into::<web_sys::HtmlElement>() {
-                            let _ = dlg.focus();
-                        }
-                        return;
-                    }
-
-                    let active = doc.active_element();
-                    let active_in_dialog = active
-                        .as_ref()
-                        .is_some_and(|a| dialog.contains(Some(a.as_ref())));
-                    let first = &focusables[0];
-                    let last = &focusables[focusables.len() - 1];
-
-                    if !active_in_dialog {
-                        ev.prevent_default();
-                        let target = if ev.shift_key() { last } else { first };
-                        let _ = target.focus();
-                        return;
-                    }
-
-                    if let Some(active_el) = active {
-                        let active_node: &web_sys::Node = active_el.as_ref();
-                        if ev.shift_key() {
-                            if active_node == first.as_ref() || active_node == dialog.as_ref() {
-                                ev.prevent_default();
-                                let _ = last.focus();
-                            }
-                        } else if active_node == last.as_ref() {
-                            ev.prevent_default();
-                            let _ = first.focus();
-                        }
-                    }
-                })
-                    as Box<dyn FnMut(web_sys::KeyboardEvent)>);
-
-                if let Some(win) = web_sys::window() {
-                    let _ = win.add_event_listener_with_callback(
-                        "keydown",
-                        closure.as_ref().unchecked_ref(),
-                    );
+        let listener_slot: KeydownListenerSlot = use_hook(|| {
+            let slot: KeydownListenerSlot = Rc::new(RefCell::new(None));
+            let dialog_selector = format!(
+                "#{dialog_id} button:not([disabled]), \
+                 #{dialog_id} a[href], \
+                 #{dialog_id} input:not([disabled]), \
+                 #{dialog_id} textarea:not([disabled]), \
+                 #{dialog_id} select:not([disabled]), \
+                 #{dialog_id} [tabindex]:not([tabindex=\"-1\"])"
+            );
+            let closure = Closure::wrap(Box::new(move |ev: web_sys::KeyboardEvent| {
+                if ev.is_composing() {
+                    return;
                 }
-                *slot.borrow_mut() = Some(closure);
-                slot
-            });
+                let key = ev.key();
+                if key == "Escape" {
+                    ev.prevent_default();
+                    on_close.call(());
+                    return;
+                }
+                if key != "Tab" || ev.ctrl_key() || ev.alt_key() || ev.meta_key() {
+                    return;
+                }
+                let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+                    return;
+                };
+                let Some(dialog) = doc.get_element_by_id(dialog_id) else {
+                    return;
+                };
+                let Ok(nodes) = doc.query_selector_all(&dialog_selector) else {
+                    return;
+                };
+                let mut focusables: Vec<web_sys::HtmlElement> = Vec::new();
+                for i in 0..nodes.length() {
+                    if let Some(node) = nodes.item(i) {
+                        if let Ok(el) = node.dyn_into::<web_sys::HtmlElement>() {
+                            focusables.push(el);
+                        }
+                    }
+                }
+                if focusables.is_empty() {
+                    ev.prevent_default();
+                    if let Ok(dlg) = dialog.dyn_into::<web_sys::HtmlElement>() {
+                        let _ = dlg.focus();
+                    }
+                    return;
+                }
+
+                let active = doc.active_element();
+                let active_in_dialog = active
+                    .as_ref()
+                    .is_some_and(|a| dialog.contains(Some(a.as_ref())));
+                let first = &focusables[0];
+                let last = &focusables[focusables.len() - 1];
+
+                if !active_in_dialog {
+                    ev.prevent_default();
+                    let target = if ev.shift_key() { last } else { first };
+                    let _ = target.focus();
+                    return;
+                }
+
+                if let Some(active_el) = active {
+                    let active_node: &web_sys::Node = active_el.as_ref();
+                    if ev.shift_key() {
+                        if active_node == first.as_ref() || active_node == dialog.as_ref() {
+                            ev.prevent_default();
+                            let _ = last.focus();
+                        }
+                    } else if active_node == last.as_ref() {
+                        ev.prevent_default();
+                        let _ = first.focus();
+                    }
+                }
+            }) as Box<dyn FnMut(web_sys::KeyboardEvent)>);
+
+            if let Some(win) = web_sys::window() {
+                let _ = win
+                    .add_event_listener_with_callback("keydown", closure.as_ref().unchecked_ref());
+            }
+            *slot.borrow_mut() = Some(closure);
+            slot
+        });
 
         use_drop(move || {
             if let Some(closure) = listener_slot.borrow_mut().take() {

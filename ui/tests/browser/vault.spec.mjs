@@ -275,8 +275,8 @@ check('confirming the full export clears both reminders',
 // --- Accessibility: lang, live regions, labels, dialogs, focus trap, Escape, focus rings (ghostkeys#74) ---
 check('document has lang="en"', (await page.locator('html').getAttribute('lang')) === 'en');
 const toastContainer = page.locator('.toast-container');
-const politeRegion = toastContainer.locator('.toast-region[role="status"][aria-live="polite"]');
-const assertiveRegion = toastContainer.locator('.toast-region[role="alert"][aria-live="assertive"]');
+const politeRegion = toastContainer.locator(':scope > .toast-region[role="status"][aria-live="polite"]');
+const assertiveRegion = toastContainer.locator(':scope > .toast-region[role="alert"][aria-live="assertive"]');
 check('toast polite and assertive sibling live regions stay mounted when empty without nested aria-live',
   (await toastContainer.count()) === 1
   && (await toastContainer.getAttribute('aria-live')) === null
@@ -379,17 +379,23 @@ check('ImportDialog invalid PEM exposes alert banner and aria-invalid/describedb
   && (await importTextarea.getAttribute('aria-invalid')) === 'true'
   && (await importTextarea.getAttribute('aria-describedby')) === 'import-pem-error');
 
-// Tab cycling stays contained inside ImportDialog (never escapes to background cards).
+// Tab cycling wraps around and stays contained inside ImportDialog (never escapes or freezes).
 let importTabEscaped = false;
+let importVisitedCloseBtn = false;
 for (let i = 0; i < 6; i++) {
   await page.keyboard.press('Tab');
-  const inside = await page.evaluate(() => {
+  const state = await page.evaluate(() => {
     const dlg = document.getElementById('import-dialog');
-    return !!dlg && dlg.contains(document.activeElement);
+    const active = document.activeElement;
+    return {
+      inside: !!dlg && dlg.contains(active),
+      isClose: !!active && active.classList.contains('close-btn'),
+    };
   });
-  if (!inside) { importTabEscaped = true; break; }
+  if (!state.inside) { importTabEscaped = true; break; }
+  if (state.isClose) importVisitedCloseBtn = true;
 }
-check('Tab stays trapped inside ImportDialog', !importTabEscaped);
+check('Tab wraps around and stays trapped inside ImportDialog', !importTabEscaped && importVisitedCloseBtn);
 await page.keyboard.press('Escape');
 await importDialog.waitFor({ state: 'detached', timeout: 5000 });
 check('Escape closes ImportDialog and restores focus to Import button',
@@ -427,17 +433,25 @@ await signDialog.locator('.dialog-footer button.btn-glow').click();
 const signErr = signDialog.locator('.error-banner[role="alert"]');
 await signErr.waitFor({ timeout: 5000 });
 check('SignDialog error banner exposes role="alert"', (await signErr.count()) === 1);
-// Shift+Tab from body/inside stays inside SignDialog.
+// Verify reverse Shift+Tab wraparound (first focusable -> last focusable) inside SignDialog.
+await signDialog.locator('button.close-btn').focus();
 await page.keyboard.press('Shift+Tab');
-const signShiftTabInside = await page.evaluate(() => {
+const signWrappedToLast = await page.evaluate(() => {
   const dlg = document.getElementById('sign-dialog');
-  return !!dlg && dlg.contains(document.activeElement);
+  const lastBtn = dlg?.querySelector('.dialog-footer button.btn-glow');
+  return !!lastBtn && document.activeElement === lastBtn;
 });
-check('Shift+Tab stays contained inside SignDialog', signShiftTabInside);
+check('Shift+Tab wraps from first to last focusable inside SignDialog', signWrappedToLast);
+// Blur explicitly to document.body to prove window-level Escape works even outside .overlay.
+await page.evaluate(() => {
+  if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+});
+const escapedFromBody = await page.evaluate(() => document.activeElement === document.body);
 await page.keyboard.press('Escape');
 await signDialog.waitFor({ state: 'detached', timeout: 5000 });
-check('Escape closes SignDialog and restores focus to Sign button',
-  (await signDialog.count()) === 0
+check('window-level Escape from document.body closes SignDialog and restores focus to Sign button',
+  escapedFromBody
+  && (await signDialog.count()) === 0
   && (await signTrigger.evaluate((el) => document.activeElement === el)));
 
 // Trigger a real polite toast via mock ImportResult to verify ToastItem and 24x24 close button.
@@ -459,22 +473,28 @@ check('live toast renders in polite region with named 24x24px close button and h
   && !!toastCloseBox && toastCloseBox.width >= 24 && toastCloseBox.height >= 24,
   toastCloseBox ? `${Math.round(toastCloseBox.width)}x${Math.round(toastCloseBox.height)}` : 'no box');
 await toastCloseBtn.click();
-await liveToast.waitFor({ state: 'detached', timeout: 5000 });
-check('clicking toast close dismisses the toast', (await liveToast.count()) === 0);
+await liveToast.waitFor({ state: 'detached', timeout: 1500 });
+check('clicking toast close immediately dismisses the toast', (await liveToast.count()) === 0);
 
-// Reduced motion clears both animation-duration and animation-delay on staggered cards.
+// Reduced motion clears both animation-duration and staggered animation-delay on card 1 (80ms default).
+const delayBeforeReduced = await page.evaluate(() => {
+  const card = document.querySelectorAll('.identity-card')[1];
+  return card ? getComputedStyle(card).animationDelay : null;
+});
 await page.emulateMedia({ reducedMotion: 'reduce' });
 const reducedMotion = await page.evaluate(() => {
-  const card = document.querySelector('.identity-card');
+  const card = document.querySelectorAll('.identity-card')[1];
   if (!card) return null;
   const cs = getComputedStyle(card);
   return { duration: cs.animationDuration, delay: cs.animationDelay };
 });
-check('prefers-reduced-motion zeroes animation-delay and minimizes animation-duration',
-  !!reducedMotion
+check('prefers-reduced-motion zeroes staggered animation-delay and minimizes animation-duration',
+  delayBeforeReduced !== null
+  && delayBeforeReduced !== '0s'
+  && !!reducedMotion
   && reducedMotion.delay === '0s'
   && parseFloat(reducedMotion.duration) <= 0.001,
-  JSON.stringify(reducedMotion));
+  JSON.stringify({ before: delayBeforeReduced, after: reducedMotion }));
 await page.emulateMedia({ reducedMotion: 'no-preference' });
 
 // --- The console must be clean -------------------------------------------
