@@ -72,11 +72,17 @@ fn all_backup_filename(stamp: &str) -> String {
     format!("ghostkeys-backup-{stamp}.json")
 }
 
-/// Local time as `YYYY-MM-DD-HHMMSS`, for backup file names.
+/// A stamp for the next backup file name: local time as `YYYY-MM-DD-HHMMSS`,
+/// never repeated within a page session.
 #[cfg(target_arch = "wasm32")]
 fn backup_stamp() -> String {
+    thread_local! {
+        static LAST: std::cell::RefCell<(String, u32)> = const {
+            std::cell::RefCell::new((String::new(), 0))
+        };
+    }
     let d = js_sys::Date::new_0();
-    format!(
+    let now = format!(
         "{:04}-{:02}-{:02}-{:02}{:02}{:02}",
         d.get_full_year(),
         d.get_month() + 1,
@@ -84,7 +90,8 @@ fn backup_stamp() -> String {
         d.get_hours(),
         d.get_minutes(),
         d.get_seconds()
-    )
+    );
+    LAST.with(|last| next_stamp(&mut last.borrow_mut(), now))
 }
 
 /// Off wasm nothing is downloaded (see `trigger_download`), so the name is
@@ -92,6 +99,21 @@ fn backup_stamp() -> String {
 #[cfg(not(target_arch = "wasm32"))]
 fn backup_stamp() -> String {
     String::new()
+}
+
+/// `now`, or `now-2`, `now-3`... if `now` was already handed out.
+///
+/// Seconds alone collide when two downloads land in the same second, and a
+/// collision is exactly what makes the browser save "name (1).json" while the
+/// confirmation names the older file.
+fn next_stamp(last: &mut (String, u32), now: String) -> String {
+    if last.0 == now {
+        last.1 += 1;
+        format!("{now}-{}", last.1)
+    } else {
+        *last = (now.clone(), 1);
+        now
+    }
 }
 
 /// "1 identity" / "3 identities".
@@ -264,7 +286,11 @@ fn export_one(fingerprint: String, mut on_downloaded: Signal<Option<(String, Str
 }
 
 fn export_all() {
-    spawn(async {
+    // Bumped whenever the user resolves the bar. A re-download still waiting
+    // on the delegate (its prompt can take a while) must not bring the bar
+    // back for a backup the user has already confirmed or dismissed.
+    let generation = *EXPORT_ALL_RESOLVED.peek();
+    spawn(async move {
         use super::toast::{self, ToastKind};
 
         let result = crate::api::delegate::send_request(GhostkeyRequest::ExportAllGhostKeys).await;
@@ -285,6 +311,9 @@ fn export_all() {
                     // Replacing any earlier pending export is right: the bar
                     // now names this file, and these are exactly the
                     // identities it holds.
+                    if *EXPORT_ALL_RESOLVED.peek() != generation {
+                        return;
+                    }
                     *CONFIRM_EXPORT_ALL.write() = Some(PendingExportAll {
                         fingerprints: keys.into_iter().map(|k| k.fingerprint).collect(),
                         filename,
@@ -323,6 +352,16 @@ fn export_all() {
 /// A full export the browser was handed, awaiting the user's word that they
 /// found the file. `Some(..)` renders the confirmation bar.
 static CONFIRM_EXPORT_ALL: GlobalSignal<Option<PendingExportAll>> = GlobalSignal::new(|| None);
+
+/// How many times the user has resolved the Export All bar (confirmed or
+/// dismissed). See `export_all`.
+static EXPORT_ALL_RESOLVED: GlobalSignal<u64> = GlobalSignal::new(|| 0);
+
+/// Close the Export All bar on the user's say-so.
+fn resolve_export_all() {
+    *EXPORT_ALL_RESOLVED.write() += 1;
+    *CONFIRM_EXPORT_ALL.write() = None;
+}
 
 #[derive(Clone, PartialEq)]
 struct PendingExportAll {
@@ -501,7 +540,7 @@ pub fn GhostKeyList() -> Element {
                             let fps = pending.fingerprints.clone();
                             move |_| {
                                 let fps = fps.clone();
-                                *CONFIRM_EXPORT_ALL.write() = None;
+                                resolve_export_all();
                                 spawn(async move { mark_backed_up(fps).await });
                             }
                         },
@@ -514,7 +553,7 @@ pub fn GhostKeyList() -> Element {
                     }
                     button {
                         class: "action-btn",
-                        onclick: move |_| *CONFIRM_EXPORT_ALL.write() = None,
+                        onclick: move |_| resolve_export_all(),
                         "Dismiss"
                     }
                 }
@@ -914,6 +953,18 @@ mod tests {
             all_backup_filename("2026-12-04-235912"),
             "ghostkeys-backup-2026-12-04-235912.json"
         );
+    }
+
+    #[test]
+    fn stamps_never_repeat() {
+        let mut last = (String::new(), 0);
+        let t = "2026-12-04-235912".to_string();
+        assert_eq!(next_stamp(&mut last, t.clone()), t);
+        assert_eq!(next_stamp(&mut last, t.clone()), format!("{t}-2"));
+        assert_eq!(next_stamp(&mut last, t.clone()), format!("{t}-3"));
+        let u = "2026-12-04-235913".to_string();
+        assert_eq!(next_stamp(&mut last, u.clone()), u);
+        assert_eq!(next_stamp(&mut last, u.clone()), format!("{u}-2"));
     }
 
     #[test]

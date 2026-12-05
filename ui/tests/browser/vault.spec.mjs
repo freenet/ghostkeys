@@ -111,16 +111,32 @@ check('Sign action still visible under the nag', actionsVisible);
 // The download itself is asserted, not just the UI that follows it. The page
 // is served under the gateway's sandbox CSP (an opaque origin, checked at the
 // top), though as a top-level page rather than inside the shell's iframe.
-const SINGLE_NAME = /^ghostkey-7bNq2Wft-\d{4}-\d{2}-\d{2}-\d{6}\.json$/;
-const ALL_NAME = /^ghostkeys-backup-\d{4}-\d{2}-\d{2}-\d{6}\.json$/;
+const SINGLE_NAME = /^ghostkey-7bNq2Wft-(\d{4}-\d{2}-\d{2})-\d{6}(-\d+)?\.json$/;
+const ALL_NAME = /^ghostkeys-backup-(\d{4}-\d{2}-\d{2})-\d{6}(-\d+)?\.json$/;
+// The stamp is the page's local date (checked either side of the download so
+// a midnight rollover cannot fail it).
+const localDate = () => page.evaluate(() => {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+});
+async function readJson(d) {
+  try { return JSON.parse(await readDownload(d)); } catch { return null; }
+}
 // The confirmation must say the browser was asked, and must never report
 // that the file was downloaded or saved: the page cannot observe either.
 const HONEST = (t) => /^Your browser was asked to save /.test(t)
   && !/\bdownloaded\b/i.test(t) && !/\bsaved\b/i.test(t);
+const dateBefore = await localDate();
 const [oneDl] = await Promise.all([page.waitForEvent('download', { timeout: 10000 }), backupBtn.click()]);
-check('Back up hands the browser a fresh, dated single-key file',
-  SINGLE_NAME.test(oneDl.suggestedFilename()), oneDl.suggestedFilename());
-check('the single-key file holds the key', (await readDownload(oneDl)).includes('signing_key_pem'));
+const dateAfter = await localDate();
+const oneMatch = SINGLE_NAME.exec(oneDl.suggestedFilename());
+check('Back up hands the browser a dated single-key file', !!oneMatch, oneDl.suggestedFilename());
+check('the file is dated today, local time',
+  !!oneMatch && [dateBefore, dateAfter].includes(oneMatch[1]), oneDl.suggestedFilename());
+const oneJson = await readJson(oneDl);
+check('the single-key file holds that key',
+  !!oneJson && oneJson.fingerprint === '7bNq2Wft' && !!oneJson.signing_key_pem, JSON.stringify(oneJson)?.slice(0, 60));
 const confirmBtn = unbackedCard.locator('button', { hasText: 'I found the file' });
 await confirmBtn.waitFor({ timeout: 5000 }).catch(() => {});
 check('download swaps the nag to an explicit confirmation', (await confirmBtn.count()) === 1);
@@ -143,6 +159,11 @@ check('confirmation offers to download again', (await againBtn.count()) === 1);
 const [againDl] = await Promise.all([page.waitForEvent('download', { timeout: 10000 }), againBtn.click()]);
 check('Download again hands over the same key again',
   SINGLE_NAME.test(againDl.suggestedFilename()), againDl.suggestedFilename());
+// Without distinct names the browser saves "name (1).json" and the
+// confirmation would point at the older file. Downloaded within the same
+// second here, which is the case that matters.
+check('the second download gets a different name',
+  againDl.suggestedFilename() !== oneDl.suggestedFilename(), againDl.suggestedFilename());
 await page.waitForFunction((name) => [...document.querySelectorAll('.backup-nag-text')]
   .some((e) => e.innerText.includes(name)), againDl.suggestedFilename(), { timeout: 5000 }).catch(() => {});
 check('after downloading again, the confirmation names the newest file',
@@ -193,7 +214,12 @@ check('Back up button still reachable at 380px', narrowBtnVisible);
 await page.setViewportSize({ width: 1280, height: 900 });
 
 // --- Export All: same honesty, for the whole vault -----------------------
-// The example stub exports every listed identity (3), like the delegate.
+// Fresh page, so two identities still need backing up and confirming has to
+// clear both. The example stub exports every listed identity (3), like the
+// delegate.
+await page.reload({ waitUntil: 'networkidle' });
+await page.waitForSelector('.identity-card', { timeout: 20000 });
+check('after reload, two identities nag again', (await page.locator('.backup-nag').count()) === 2);
 const allBar = page.locator('.vault-section > .backup-nag');
 async function exportAll(trigger) {
   const [d] = await Promise.all([page.waitForEvent('download', { timeout: 10000 }), trigger.click()]);
@@ -202,9 +228,12 @@ async function exportAll(trigger) {
 }
 const exportAllBtn = page.locator('button', { hasText: 'Export All' });
 const allDl = await exportAll(exportAllBtn);
-check('Export All hands the browser a fresh, dated full backup',
+check('Export All hands the browser a dated full backup',
   ALL_NAME.test(allDl.suggestedFilename()), allDl.suggestedFilename());
-check('the full backup holds the keys', (await readDownload(allDl)).includes('signing_key_pem'));
+const allJson = await readJson(allDl);
+check('the full backup holds every identity',
+  Array.isArray(allJson) && ['3xKm9Rvp', '7bNq2Wft', 'Hv5sRe8x'].every((fp) => allJson.some((k) => k.fingerprint === fp)),
+  JSON.stringify(allJson)?.slice(0, 60));
 check('Export All shows one confirmation bar', (await allBar.count()) === 1);
 const allText = await allBar.locator('.backup-nag-text').innerText();
 check('Export All bar names exactly that file and counts correctly',
@@ -219,23 +248,24 @@ check('Export All raises no success toast', (await page.locator('.toast-success'
 await allBar.locator('button', { hasText: 'Dismiss' }).click();
 await allBar.waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
 check('Dismiss hides the bar', (await allBar.count()) === 0);
-check('Dismiss leaves the reminder in place',
-  (await stillNagging.locator('.backup-nag').count()) === 1);
+check('Dismiss leaves both reminders in place', (await page.locator('.backup-nag').count()) === 2);
 
-await exportAll(exportAllBtn);
+const allSecond = await exportAll(exportAllBtn);
 const allAgain = await exportAll(allBar.locator('button', { hasText: 'Download again' }));
 check('Export All bar can download again', ALL_NAME.test(allAgain.suggestedFilename()), allAgain.suggestedFilename());
+check('each full export gets a different name',
+  new Set([allDl, allSecond, allAgain].map((d) => d.suggestedFilename())).size === 3);
 await page.waitForFunction((name) => {
   const e = document.querySelector('.vault-section > .backup-nag .backup-nag-text');
   return e && e.innerText.includes(name);
 }, allAgain.suggestedFilename(), { timeout: 5000 }).catch(() => {});
 check('after downloading again, the bar names the newest file',
   (await allBar.locator('.backup-nag-text').innerText()).includes(allAgain.suggestedFilename()));
-check('a card nag survives the full export until confirmed',
-  (await stillNagging.locator('.backup-nag').count()) === 1);
+check('card reminders survive the full export until confirmed',
+  (await page.locator('.identity-card .backup-nag').count()) === 2);
 await allBar.locator('button', { hasText: 'I found the file' }).click();
 await page.waitForFunction(() => document.querySelectorAll('.backup-nag').length === 0, null, { timeout: 5000 }).catch(() => {});
-check('confirming the full export clears every reminder',
+check('confirming the full export clears both reminders',
   (await page.locator('.backup-nag').count()) === 0);
 
 // --- The console must be clean -------------------------------------------
