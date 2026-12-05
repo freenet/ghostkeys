@@ -285,10 +285,12 @@ fn export_one(fingerprint: String, mut on_downloaded: Signal<Option<(String, Str
     });
 }
 
-fn export_all() {
-    // Bumped whenever the user resolves the bar. A re-download still waiting
-    // on the delegate (its prompt can take a while) must not bring the bar
-    // back for a backup the user has already confirmed or dismissed.
+/// Export every identity. `retry` is the confirmation bar's "Download again".
+fn export_all(retry: bool) {
+    // Bumped whenever the user resolves the bar. A "Download again" still
+    // waiting on the delegate (its prompt can take a while) must not hand over
+    // a file, or re-open the bar, for a backup the user has since confirmed or
+    // dismissed. A fresh "Export All" click is always honoured.
     let generation = *EXPORT_ALL_RESOLVED.peek();
     spawn(async move {
         use super::toast::{self, ToastKind};
@@ -302,6 +304,9 @@ fn export_all() {
                     return;
                 }
                 let json = serde_json::to_string_pretty(&keys).unwrap_or_default();
+                if retry && *EXPORT_ALL_RESOLVED.peek() != generation {
+                    return;
+                }
                 let filename = all_backup_filename(&backup_stamp());
                 if trigger_download(&json, &filename) {
                     // No success toast: the page only knows the browser was
@@ -311,9 +316,6 @@ fn export_all() {
                     // Replacing any earlier pending export is right: the bar
                     // now names this file, and these are exactly the
                     // identities it holds.
-                    if *EXPORT_ALL_RESOLVED.peek() != generation {
-                        return;
-                    }
                     *CONFIRM_EXPORT_ALL.write() = Some(PendingExportAll {
                         fingerprints: keys.into_iter().map(|k| k.fingerprint).collect(),
                         filename,
@@ -472,7 +474,7 @@ pub fn GhostKeyList() -> Element {
                 div { class: "header-actions",
                     button {
                         class: "action-btn",
-                        onclick: move |_| export_all(),
+                        onclick: move |_| export_all(false),
                         "Export All"
                     }
                     button {
@@ -548,7 +550,7 @@ pub fn GhostKeyList() -> Element {
                     }
                     button {
                         class: "action-btn",
-                        onclick: move |_| export_all(),
+                        onclick: move |_| export_all(true),
                         "Download again"
                     }
                     button {

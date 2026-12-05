@@ -160,8 +160,9 @@ const [againDl] = await Promise.all([page.waitForEvent('download', { timeout: 10
 check('Download again hands over the same key again',
   SINGLE_NAME.test(againDl.suggestedFilename()), againDl.suggestedFilename());
 // Without distinct names the browser saves "name (1).json" and the
-// confirmation would point at the older file. Downloaded within the same
-// second here, which is the case that matters.
+// confirmation would point at the older file. The mock answers at once, so
+// the two usually land in the same second -- the case that matters -- but not
+// always; `stamps_never_repeat` pins the de-duplication itself.
 check('the second download gets a different name',
   againDl.suggestedFilename() !== oneDl.suggestedFilename(), againDl.suggestedFilename());
 await page.waitForFunction((name) => [...document.querySelectorAll('.backup-nag-text')]
