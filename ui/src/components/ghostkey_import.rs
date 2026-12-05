@@ -258,52 +258,78 @@ pub fn ImportDialog(on_close: EventHandler<()>, on_import: EventHandler<GhostKey
         _ => None,
     };
 
+    let show_parse_err = parse_err.is_some() && !combined_pem.read().trim().is_empty();
+
     rsx! {
-        div { class: "overlay",
+        div {
+            class: "overlay",
             onclick: move |_| on_close.call(()),
+            onkeydown: move |e: KeyboardEvent| {
+                if e.key() == Key::Escape {
+                    e.prevent_default();
+                    on_close.call(());
+                }
+            },
 
             div {
                 class: "dialog",
+                role: "dialog",
+                aria_modal: "true",
+                aria_labelledby: "import-dialog-title",
+                tabindex: "-1",
                 onclick: move |e| e.stop_propagation(),
 
                 div { class: "dialog-header",
-                    h3 { class: "dialog-title", "Import Identity" }
+                    h3 { id: "import-dialog-title", class: "dialog-title", "Import Identity" }
                     button {
+                        r#type: "button",
                         class: "close-btn",
+                        title: "Close import dialog",
+                        aria_label: "Close import dialog",
                         onclick: move |_| on_close.call(()),
-                        "\u{00d7}"
+                        span { aria_hidden: "true", "\u{00d7}" }
                     }
                 }
 
                 div { class: "dialog-body",
                     div { class: "field",
-                        label { class: "field-label", "Ghost Key (certificate + signing key)" }
+                        label { class: "field-label", r#for: "import-pem-input", "Ghost Key (certificate + signing key)" }
                         textarea {
+                            id: "import-pem-input",
                             class: "pem-field",
                             placeholder: "Paste the full Ghost Key text from freenet.org here.\nIt should contain both the -----BEGIN GHOSTKEY_CERTIFICATE_V1----- block and the -----BEGIN ED25519_SIGNING_KEY_V1----- block.",
                             rows: 10,
+                            aria_invalid: if show_parse_err { "true" } else { "false" },
+                            aria_describedby: if show_parse_err { Some("import-pem-error") } else { None },
+                            onmounted: move |e| {
+                                spawn(async move {
+                                    let _ = e.set_focus(true).await;
+                                });
+                            },
                             value: "{combined_pem}",
                             oninput: move |e| combined_pem.set(e.value()),
                         }
                         if let Some(err) = parse_err.as_ref() {
                             if !combined_pem.read().trim().is_empty() {
-                                div { class: "error-banner", "{err}" }
+                                div { id: "import-pem-error", class: "error-banner", role: "alert", "{err}" }
                             }
                         }
                     }
 
                     if let Some(err) = error_msg.read().as_ref() {
-                        div { class: "error-banner", "{err}" }
+                        div { class: "error-banner", role: "alert", "{err}" }
                     }
                 }
 
                 div { class: "dialog-footer",
                     button {
+                        r#type: "button",
                         class: "action-btn",
                         onclick: move |_| on_close.call(()),
                         "Cancel"
                     }
                     button {
+                        r#type: "button",
                         class: "btn-glow",
                         disabled: !can_import || *importing.read(),
                         onclick: move |_| {

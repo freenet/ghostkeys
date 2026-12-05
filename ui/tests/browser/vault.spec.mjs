@@ -48,6 +48,9 @@ check('three example identities render', cards === 3, `got ${cards}`);
 // --- The way back to the app the user left ------------------------------
 const returnBanner = page.locator('.return-banner');
 check('return-to-app banner renders', (await returnBanner.count()) === 1);
+check('return-to-app banner exposes region landmark and label',
+  (await returnBanner.getAttribute('role')) === 'region'
+  && (await returnBanner.getAttribute('aria-label')) === 'Return to calling application');
 const returnLink = returnBanner.locator('a.return-link');
 const href = await returnLink.getAttribute('href');
 check('return link is a relative, same-origin contract path',
@@ -268,6 +271,100 @@ await allBar.locator('button', { hasText: 'I found the file' }).click();
 await page.waitForFunction(() => document.querySelectorAll('.backup-nag').length === 0, null, { timeout: 5000 }).catch(() => {});
 check('confirming the full export clears both reminders',
   (await page.locator('.backup-nag').count()) === 0);
+
+// --- Accessibility: lang, live regions, labels, dialogs, Escape, focus rings (ghostkeys#74) ---
+check('document has lang="en"', (await page.locator('html').getAttribute('lang')) === 'en');
+const toastContainer = page.locator('.toast-container');
+check('toast live region stays mounted even when empty',
+  (await toastContainer.count()) === 1
+  && (await toastContainer.getAttribute('aria-live')) === 'polite');
+const connBadge = page.locator('.status-badge');
+check('connection badge exposes polite status role',
+  (await connBadge.getAttribute('role')) === 'status'
+  && (await connBadge.getAttribute('aria-live')) === 'polite');
+check('half-lost-identity warning exposes alert role',
+  (await page.locator('.vault-warning').getAttribute('role')) === 'alert');
+
+const firstLabelInput = page.locator('.identity-card', { has: page.locator('code', { hasText: '3xKm9Rvp' }) }).locator('input.label-input');
+check('identity name input has per-identity aria-label',
+  (await firstLabelInput.getAttribute('aria-label')) === 'Identity name for 3xKm9Rvp');
+const card3x = page.locator('.identity-card', { has: page.locator('code', { hasText: '3xKm9Rvp' }) });
+check('Sign button has identity-scoped aria-label preserving visible text',
+  (await card3x.locator('button.action-sign').getAttribute('aria-label')) === 'Sign with identity 3xKm9Rvp');
+check('Remove button has identity-scoped aria-label preserving visible text',
+  (await card3x.locator('button.action-delete').getAttribute('aria-label')) === 'Remove identity 3xKm9Rvp');
+
+// Delete confirmation prompt exposes alert role and contextual Yes/No labels.
+await card3x.locator('button.action-delete').click();
+const confirmPrompt = card3x.locator('.confirm-prompt');
+await confirmPrompt.waitFor({ timeout: 5000 }).catch(() => {});
+check('delete confirmation prompt exposes alert role',
+  (await confirmPrompt.getAttribute('role')) === 'alert');
+check('delete confirmation Yes/No buttons have identity-scoped labels',
+  (await card3x.locator('button.action-confirm-yes').getAttribute('aria-label')) === 'Yes, delete identity 3xKm9Rvp'
+  && (await card3x.locator('button', { hasText: 'No' }).getAttribute('aria-label')) === 'No, keep identity 3xKm9Rvp');
+await card3x.locator('button', { hasText: 'No' }).click();
+await confirmPrompt.waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
+
+// ImportDialog: dialog ARIA, labeled textarea, error alert, close button name, Escape dismiss.
+await page.locator('.header-actions button.btn-glow').click();
+const importDialog = page.locator('[role="dialog"][aria-labelledby="import-dialog-title"]');
+await importDialog.waitFor({ timeout: 5000 }).catch(() => {});
+check('ImportDialog exposes role="dialog", aria-modal="true", aria-labelledby',
+  (await importDialog.count()) === 1
+  && (await importDialog.getAttribute('aria-modal')) === 'true');
+check('ImportDialog close button has accessible name and hidden glyph',
+  (await importDialog.locator('button.close-btn').getAttribute('aria-label')) === 'Close import dialog'
+  && (await importDialog.locator('button.close-btn span[aria-hidden="true"]').count()) === 1);
+const importTextarea = importDialog.locator('textarea#import-pem-input');
+check('ImportDialog textarea is paired with <label for> and focused on open',
+  (await importDialog.locator('label[for="import-pem-input"]').count()) === 1
+  && (await importTextarea.evaluate((el) => document.activeElement === el)));
+await importTextarea.fill('not a valid pem');
+const importErr = importDialog.locator('#import-pem-error[role="alert"]');
+await importErr.waitFor({ timeout: 5000 }).catch(() => {});
+check('ImportDialog invalid PEM exposes alert banner and aria-invalid/describedby',
+  (await importErr.count()) === 1
+  && (await importTextarea.getAttribute('aria-invalid')) === 'true'
+  && (await importTextarea.getAttribute('aria-describedby')) === 'import-pem-error');
+await page.keyboard.press('Escape');
+await importDialog.waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
+check('Escape closes ImportDialog', (await importDialog.count()) === 0);
+
+// SignDialog: dialog ARIA, labeled textarea, close button name, Escape dismiss.
+await card3x.locator('button.action-sign').click();
+const signDialog = page.locator('[role="dialog"][aria-labelledby="sign-dialog-title"]');
+await signDialog.waitFor({ timeout: 5000 }).catch(() => {});
+check('SignDialog exposes role="dialog", aria-modal="true", aria-labelledby',
+  (await signDialog.count()) === 1
+  && (await signDialog.getAttribute('aria-modal')) === 'true');
+check('SignDialog close button has accessible name and hidden glyph',
+  (await signDialog.locator('button.close-btn').getAttribute('aria-label')) === 'Close sign dialog'
+  && (await signDialog.locator('button.close-btn span[aria-hidden="true"]').count()) === 1);
+const signTextarea = signDialog.locator('textarea#sign-message-input');
+check('SignDialog message textarea is paired with <label for> and focused on open',
+  (await signDialog.locator('label[for="sign-message-input"]').count()) === 1
+  && (await signTextarea.evaluate((el) => document.activeElement === el)));
+await page.keyboard.press('Escape');
+await signDialog.waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
+check('Escape closes SignDialog', (await signDialog.count()) === 0);
+
+// Visible :focus-visible outline on keyboard navigation.
+await page.locator('.header-actions button', { hasText: 'Export All' }).focus();
+await page.keyboard.press('Tab');
+const focusRing = await page.evaluate(() => {
+  const el = document.activeElement;
+  if (!el) return null;
+  const cs = getComputedStyle(el);
+  return {
+    matches: el.matches(':focus-visible'),
+    style: cs.outlineStyle,
+    width: parseFloat(cs.outlineWidth) || 0,
+  };
+});
+check('keyboard Tab renders a visible :focus-visible outline',
+  !!focusRing && focusRing.matches && focusRing.style !== 'none' && focusRing.width > 0,
+  JSON.stringify(focusRing));
 
 // --- The console must be clean -------------------------------------------
 check('browser console has no errors', consoleErrors.length === 0, consoleErrors.slice(0, 3).join(' | '));

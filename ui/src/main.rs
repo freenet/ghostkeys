@@ -102,9 +102,9 @@ fn App() -> Element {
     rsx! {
         document::Stylesheet { href: STYLE }
         div { class: "scene",
-            div { class: "scene-grain" }
+            div { class: "scene-grain", aria_hidden: "true" }
             header { class: "app-header",
-                div { class: "logo-mark" }
+                div { class: "logo-mark", aria_hidden: "true" }
                 h1 { class: "app-title",
                     span { class: "title-ghost", "Ghost" }
                     span { class: "title-key", "key" }
@@ -227,6 +227,12 @@ fn ConnectionBadge(status: ConnectionStatus) -> Element {
     };
 
     rsx! {
-        div { class: "{class}", "{label}" }
+        div {
+            class: "{class}",
+            role: "status",
+            aria_live: "polite",
+            aria_atomic: "true",
+            "{label}"
+        }
     }
 }

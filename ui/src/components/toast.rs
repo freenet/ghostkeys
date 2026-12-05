@@ -40,14 +40,15 @@ pub fn show(message: impl Into<String>, kind: ToastKind) {
 pub fn ToastContainer() -> Element {
     let toasts = TOASTS.read();
 
-    if toasts.is_empty() {
-        return rsx! {};
-    }
-
+    // Keep the live-region container mounted even when empty so assistive
+    // technology observes newly inserted toasts reliably.
     rsx! {
-        div { class: "toast-container",
+        div {
+            class: "toast-container",
+            aria_live: "polite",
+            aria_atomic: "false",
             for toast in toasts.iter() {
-                ToastItem { toast: toast.clone() }
+                ToastItem { key: "{toast.id}", toast: toast.clone() }
             }
         }
     }
@@ -55,21 +56,25 @@ pub fn ToastContainer() -> Element {
 
 #[component]
 fn ToastItem(toast: Toast) -> Element {
-    let class = match toast.kind {
-        ToastKind::Success => "toast toast-success",
-        ToastKind::Error => "toast toast-error",
-        ToastKind::Info => "toast toast-info",
+    let (class, role) = match toast.kind {
+        ToastKind::Success => ("toast toast-success", "status"),
+        ToastKind::Error => ("toast toast-error", "alert"),
+        ToastKind::Info => ("toast toast-info", "status"),
     };
     let id = toast.id;
 
     rsx! {
         div {
             class: "{class}",
+            role: "{role}",
             span { "{toast.message}" }
             button {
+                r#type: "button",
                 class: "toast-close",
+                title: "Dismiss notification",
+                aria_label: "Dismiss notification",
                 onclick: move |_| TOASTS.write().retain(|t| t.id != id),
-                "\u{00d7}"
+                span { aria_hidden: "true", "\u{00d7}" }
             }
         }
     }

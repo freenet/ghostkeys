@@ -478,9 +478,10 @@ pub fn GhostKeyList() -> Element {
                         "Export All"
                     }
                     button {
+                        r#type: "button",
                         class: "btn-glow",
                         onclick: move |_| *SHOW_IMPORT.write() = true,
-                        span { class: "btn-icon", "+" }
+                        span { class: "btn-icon", aria_hidden: "true", "+" }
                         span { "Import" }
                     }
                 }
@@ -504,7 +505,10 @@ pub fn GhostKeyList() -> Element {
             }
 
             if let Some(target) = return_to.as_ref() {
-                div { class: "return-banner",
+                div {
+                    class: "return-banner",
+                    role: "region",
+                    aria_label: "Return to calling application",
                     span { class: "return-banner-text",
                         "Your ghostkey is in the vault. Back to where you came from:"
                     }
@@ -562,7 +566,7 @@ pub fn GhostKeyList() -> Element {
             }
 
             if unusable > 0 {
-                div { class: "vault-warning",
+                div { class: "vault-warning", role: "alert",
                     strong {
                         if unusable == 1 {
                             "One identity can no longer sign."
@@ -580,7 +584,7 @@ pub fn GhostKeyList() -> Element {
 
             if keys.is_empty() {
                 div { class: "empty-vault",
-                    div { class: "empty-icon" }
+                    div { class: "empty-icon", aria_hidden: "true" }
                     p { class: "empty-title", "No identities yet" }
                     p { class: "empty-hint",
                         "Ghostkeys are issued when you donate to Freenet. "
@@ -759,7 +763,7 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
             class: "identity-card {tier_class}",
             style: "animation-delay: {delay}",
 
-            div { class: "card-glow" }
+            div { class: "card-glow", aria_hidden: "true" }
 
             div { class: "card-inner",
                 div { class: "card-top-row",
@@ -784,6 +788,7 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                     input {
                         class: "label-input",
                         r#type: "text",
+                        aria_label: "Identity name for {info.fingerprint}",
                         placeholder: "Name this identity...",
                         value: "{label_input}",
                         oninput: move |e| label_input.set(e.value()),
@@ -882,13 +887,17 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
 
                 div { class: "card-actions-row",
                     button {
+                        r#type: "button",
                         class: "action-btn action-sign",
+                        aria_label: "Sign with identity {info.fingerprint}",
                         onclick: move |_| *SIGN_FINGERPRINT.write() = Some(fp_for_sign.clone()),
                         "Sign"
                     }
                     if !is_default {
                         button {
+                            r#type: "button",
                             class: "action-btn",
+                            aria_label: "Set Default for identity {info.fingerprint}",
                             onclick: {
                                 let fp = fp_for_default.clone();
                                 move |_| {
@@ -905,9 +914,11 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                         }
                     }
                     if *confirming_delete.read() {
-                        span { class: "confirm-prompt", "Delete this identity?" }
+                        span { class: "confirm-prompt", role: "alert", "Delete this identity?" }
                         button {
+                            r#type: "button",
                             class: "action-btn action-confirm-yes",
+                            aria_label: "Yes, delete identity {info.fingerprint}",
                             onclick: move |_| {
                                 let fp = fp_for_delete.clone();
                                 GHOSTKEYS.write().retain(|k| k.fingerprint != fp);
@@ -920,13 +931,17 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                             "Yes"
                         }
                         button {
+                            r#type: "button",
                             class: "action-btn",
+                            aria_label: "No, keep identity {info.fingerprint}",
                             onclick: move |_| confirming_delete.set(false),
                             "No"
                         }
                     } else {
                         button {
+                            r#type: "button",
                             class: "action-btn action-delete",
+                            aria_label: "Remove identity {info.fingerprint}",
                             onclick: move |_| confirming_delete.set(true),
                             "Remove"
                         }
