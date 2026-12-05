@@ -13,23 +13,33 @@ pub fn SignDialog(fingerprint: String, on_close: EventHandler<()>) -> Element {
     let fp = fingerprint.clone();
 
     let has_result = signed_output.read().is_some();
+    crate::components::modal_a11y::use_modal_focus_and_escape("sign-dialog", on_close);
 
     rsx! {
-        div { class: "overlay",
+        div {
+            class: "overlay",
             onclick: move |_| on_close.call(()),
 
             div {
+                id: "sign-dialog",
                 class: "dialog",
+                role: "dialog",
+                aria_modal: "true",
+                aria_labelledby: "sign-dialog-title",
+                tabindex: "-1",
                 onclick: move |e| e.stop_propagation(),
 
                 div { class: "dialog-header",
-                    h3 { class: "dialog-title",
+                    h3 { id: "sign-dialog-title", class: "dialog-title",
                         if has_result { "Signed Message" } else { "Sign Message" }
                     }
                     button {
+                        r#type: "button",
                         class: "close-btn",
+                        title: "Close sign dialog",
+                        aria_label: "Close sign dialog",
                         onclick: move |_| on_close.call(()),
-                        "\u{00d7}"
+                        span { aria_hidden: "true", "\u{00d7}" }
                     }
                 }
 
@@ -42,22 +52,29 @@ pub fn SignDialog(fingerprint: String, on_close: EventHandler<()>) -> Element {
                     if has_result {
                         // Result view: show the signed output with copy button
                         div { class: "field",
-                            label { class: "field-label", "Original message" }
+                            div { class: "field-label", "Original message" }
                             div { class: "result-message", "{message}" }
                         }
 
                         div { class: "field",
-                            label { class: "field-label", "Signed output" }
+                            label { class: "field-label", r#for: "sign-output-field", "Signed output" }
                             textarea {
+                                id: "sign-output-field",
                                 class: "pem-field result-field",
                                 rows: 10,
                                 readonly: true,
+                                onmounted: move |e| {
+                                    spawn(async move {
+                                        let _ = e.set_focus(true).await;
+                                    });
+                                },
                                 value: signed_output.read().as_deref().unwrap_or(""),
                             }
                         }
 
                         div { class: "dialog-footer",
                             button {
+                                r#type: "button",
                                 class: "action-btn",
                                 onclick: move |_| {
                                     // Reset to sign another message
@@ -68,6 +85,7 @@ pub fn SignDialog(fingerprint: String, on_close: EventHandler<()>) -> Element {
                                 "Sign Another"
                             }
                             button {
+                                r#type: "button",
                                 class: "btn-glow",
                                 onclick: move |_| {
                                     copy_to_clipboard(signed_output.read().as_deref().unwrap_or(""));
@@ -76,6 +94,7 @@ pub fn SignDialog(fingerprint: String, on_close: EventHandler<()>) -> Element {
                                 "Copy"
                             }
                             button {
+                                r#type: "button",
                                 class: "action-btn",
                                 onclick: move |_| on_close.call(()),
                                 "Done"
@@ -84,27 +103,35 @@ pub fn SignDialog(fingerprint: String, on_close: EventHandler<()>) -> Element {
                     } else {
                         // Input view: enter message and sign
                         div { class: "field",
-                            label { class: "field-label", "Message" }
+                            label { class: "field-label", r#for: "sign-message-input", "Message" }
                             textarea {
+                                id: "sign-message-input",
                                 class: "message-field",
                                 placeholder: "Enter message to sign...",
                                 rows: 4,
+                                onmounted: move |e| {
+                                    spawn(async move {
+                                        let _ = e.set_focus(true).await;
+                                    });
+                                },
                                 value: "{message}",
                                 oninput: move |e| message.set(e.value()),
                             }
                         }
 
                         if let Some(err) = error_msg.read().as_ref() {
-                            div { class: "error-banner", "{err}" }
+                            div { class: "error-banner", role: "alert", "{err}" }
                         }
 
                         div { class: "dialog-footer",
                             button {
+                                r#type: "button",
                                 class: "action-btn",
                                 onclick: move |_| on_close.call(()),
                                 "Cancel"
                             }
                             button {
+                                r#type: "button",
                                 class: "btn-glow",
                                 disabled: message.read().is_empty() || *signing.read(),
                                 onclick: {

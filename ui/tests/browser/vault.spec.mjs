@@ -48,6 +48,9 @@ check('three example identities render', cards === 3, `got ${cards}`);
 // --- The way back to the app the user left ------------------------------
 const returnBanner = page.locator('.return-banner');
 check('return-to-app banner renders', (await returnBanner.count()) === 1);
+check('return-to-app banner exposes region landmark and label',
+  (await returnBanner.getAttribute('role')) === 'region'
+  && (await returnBanner.getAttribute('aria-label')) === 'Return to calling application');
 const returnLink = returnBanner.locator('a.return-link');
 const href = await returnLink.getAttribute('href');
 check('return link is a relative, same-origin contract path',
@@ -268,6 +271,231 @@ await allBar.locator('button', { hasText: 'I found the file' }).click();
 await page.waitForFunction(() => document.querySelectorAll('.backup-nag').length === 0, null, { timeout: 5000 }).catch(() => {});
 check('confirming the full export clears both reminders',
   (await page.locator('.backup-nag').count()) === 0);
+
+// --- Accessibility: lang, live regions, labels, dialogs, focus trap, Escape, focus rings (ghostkeys#74) ---
+check('document has lang="en"', (await page.locator('html').getAttribute('lang')) === 'en');
+const toastContainer = page.locator('.toast-container');
+const politeRegion = toastContainer.locator(':scope > .toast-region[role="status"][aria-live="polite"]');
+const assertiveRegion = toastContainer.locator(':scope > .toast-region[role="alert"][aria-live="assertive"]');
+check('toast polite and assertive sibling live regions stay mounted when empty without nested aria-live',
+  (await toastContainer.count()) === 1
+  && (await toastContainer.getAttribute('aria-live')) === null
+  && (await politeRegion.count()) === 1
+  && (await assertiveRegion.count()) === 1
+  && (await toastContainer.locator('.toast').count()) === 0);
+const connBadge = page.locator('.status-badge');
+check('connection badge exposes polite status role',
+  (await connBadge.getAttribute('role')) === 'status'
+  && (await connBadge.getAttribute('aria-live')) === 'polite'
+  && (await connBadge.getAttribute('aria-atomic')) === 'true');
+check('half-lost-identity warning exposes alert role',
+  (await page.locator('.vault-warning').getAttribute('role')) === 'alert');
+
+const card3x = page.locator('.identity-card', { has: page.locator('code', { hasText: '3xKm9Rvp' }) });
+const firstLabelInput = card3x.locator('input.label-input');
+check('identity name input has per-identity aria-label',
+  (await firstLabelInput.getAttribute('aria-label')) === 'Identity name for 3xKm9Rvp');
+check('Sign button has identity-scoped aria-label preserving visible text',
+  (await card3x.locator('button.action-sign').getAttribute('aria-label')) === 'Sign with identity 3xKm9Rvp');
+check('Set Default button has identity-scoped aria-label preserving visible text',
+  (await card3x.locator('button', { hasText: /^Set Default$/ }).getAttribute('aria-label')) === 'Set Default for identity 3xKm9Rvp');
+check('Remove button has identity-scoped aria-label preserving visible text',
+  (await card3x.locator('button.action-delete').getAttribute('aria-label')) === 'Remove identity 3xKm9Rvp');
+
+// Delete confirmation prompt exposes alert role and contextual Yes/No labels.
+await card3x.locator('button.action-delete').click();
+const confirmPrompt = card3x.locator('.confirm-prompt');
+await confirmPrompt.waitFor({ timeout: 5000 }).catch(() => {});
+check('delete confirmation prompt exposes alert role',
+  (await confirmPrompt.getAttribute('role')) === 'alert');
+check('delete confirmation Yes/No buttons have identity-scoped labels',
+  (await card3x.locator('button.action-confirm-yes').getAttribute('aria-label')) === 'Yes, delete identity 3xKm9Rvp'
+  && (await card3x.locator('button', { hasText: /^No$/ }).getAttribute('aria-label')) === 'No, keep identity 3xKm9Rvp');
+await card3x.locator('button', { hasText: /^No$/ }).click();
+await confirmPrompt.waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
+
+// Non-vacuous :focus-visible ring check on .label-input (formerly `outline: none`).
+// Shift+Tab from Sign (immediately after .label-input on the backed-up card) lands
+// keyboard focus directly on .label-input so :focus-visible activates.
+await card3x.locator('button.action-sign').focus();
+await page.keyboard.press('Shift+Tab');
+await page.waitForFunction(
+  () => document.activeElement?.classList?.contains('label-input'),
+  null,
+  { timeout: 5000 },
+).catch(() => {});
+const inputFocusRing = await page.evaluate(() => {
+  const el = document.activeElement;
+  if (!el || !el.classList.contains('label-input')) return null;
+  const cs = getComputedStyle(el);
+  return {
+    matches: el.matches(':focus-visible'),
+    style: cs.outlineStyle,
+    width: cs.outlineWidth,
+    offset: cs.outlineOffset,
+    color: cs.outlineColor,
+  };
+});
+check('keyboard Tab onto .label-input renders custom 2px solid --glow :focus-visible ring',
+  !!inputFocusRing
+  && inputFocusRing.matches
+  && inputFocusRing.style === 'solid'
+  && inputFocusRing.width === '2px'
+  && inputFocusRing.offset === '2px'
+  && inputFocusRing.color === 'rgb(126, 180, 255)',
+  JSON.stringify(inputFocusRing));
+
+// ImportDialog: dialog ARIA, labeled textarea, clean initial state, focus trap, Escape + focus restore.
+const importTrigger = page.locator('.header-actions button.btn-glow');
+await importTrigger.focus();
+await importTrigger.click();
+const importDialog = page.locator('#import-dialog[role="dialog"][aria-labelledby="import-dialog-title"]');
+await importDialog.waitFor({ timeout: 5000 });
+const importTitleText = (await importDialog.locator('#import-dialog-title').innerText()).trim();
+check('ImportDialog exposes role="dialog", aria-modal="true", and valid aria-labelledby heading',
+  (await importDialog.count()) === 1
+  && (await importDialog.getAttribute('aria-modal')) === 'true'
+  && importTitleText.length > 0,
+  importTitleText);
+check('ImportDialog close button has accessible name and hidden glyph',
+  (await importDialog.locator('button.close-btn').getAttribute('aria-label')) === 'Close import dialog'
+  && (await importDialog.locator('button.close-btn span[aria-hidden="true"]').count()) === 1);
+const importTextarea = importDialog.locator('textarea#import-pem-input');
+await page.waitForFunction(
+  () => document.activeElement?.id === 'import-pem-input',
+  null,
+  { timeout: 5000 },
+).catch(() => {});
+check('ImportDialog textarea is paired with <label for>, focused on open, and clean initially',
+  (await importDialog.locator('label[for="import-pem-input"]').count()) === 1
+  && (await importTextarea.evaluate((el) => document.activeElement === el))
+  && (await importTextarea.getAttribute('aria-invalid')) === 'false'
+  && (await importTextarea.getAttribute('aria-describedby')) === null);
+await importTextarea.fill('not a valid pem');
+const importErr = importDialog.locator('#import-pem-error[role="alert"]');
+await importErr.waitFor({ timeout: 5000 });
+check('ImportDialog invalid PEM exposes alert banner and aria-invalid/describedby',
+  (await importErr.count()) === 1
+  && (await importTextarea.getAttribute('aria-invalid')) === 'true'
+  && (await importTextarea.getAttribute('aria-describedby')) === 'import-pem-error');
+
+// Tab cycling wraps around and stays contained inside ImportDialog (never escapes or freezes).
+let importTabEscaped = false;
+let importVisitedCloseBtn = false;
+for (let i = 0; i < 6; i++) {
+  await page.keyboard.press('Tab');
+  const state = await page.evaluate(() => {
+    const dlg = document.getElementById('import-dialog');
+    const active = document.activeElement;
+    return {
+      inside: !!dlg && dlg.contains(active),
+      isClose: !!active && active.classList.contains('close-btn'),
+    };
+  });
+  if (!state.inside) { importTabEscaped = true; break; }
+  if (state.isClose) importVisitedCloseBtn = true;
+}
+check('Tab wraps around and stays trapped inside ImportDialog', !importTabEscaped && importVisitedCloseBtn);
+await page.keyboard.press('Escape');
+await importDialog.waitFor({ state: 'detached', timeout: 5000 });
+check('Escape closes ImportDialog and restores focus to Import button',
+  (await importDialog.count()) === 0
+  && (await importTrigger.evaluate((el) => document.activeElement === el)));
+
+// SignDialog: dialog ARIA, focus trap, error banner alert + window Escape after button disable, focus restore.
+const signTrigger = card3x.locator('button.action-sign');
+await signTrigger.focus();
+await signTrigger.click();
+const signDialog = page.locator('#sign-dialog[role="dialog"][aria-labelledby="sign-dialog-title"]');
+await signDialog.waitFor({ timeout: 5000 });
+const signTitleText = (await signDialog.locator('#sign-dialog-title').innerText()).trim();
+check('SignDialog exposes role="dialog", aria-modal="true", and valid aria-labelledby heading',
+  (await signDialog.count()) === 1
+  && (await signDialog.getAttribute('aria-modal')) === 'true'
+  && signTitleText.length > 0,
+  signTitleText);
+check('SignDialog close button has accessible name and hidden glyph',
+  (await signDialog.locator('button.close-btn').getAttribute('aria-label')) === 'Close sign dialog'
+  && (await signDialog.locator('button.close-btn span[aria-hidden="true"]').count()) === 1);
+const signTextarea = signDialog.locator('textarea#sign-message-input');
+await page.waitForFunction(
+  () => document.activeElement?.id === 'sign-message-input',
+  null,
+  { timeout: 5000 },
+).catch(() => {});
+check('SignDialog message textarea is paired with <label for> and focused on open',
+  (await signDialog.locator('label[for="sign-message-input"]').count()) === 1
+  && (await signTextarea.evaluate((el) => document.activeElement === el)));
+// Trigger mock-mode Sign error (disables Sign button during request, dropping focus to body),
+// verify role="alert" error banner renders and window-level Escape still closes the dialog.
+await signTextarea.fill('hello');
+await signDialog.locator('.dialog-footer button.btn-glow').click();
+const signErr = signDialog.locator('.error-banner[role="alert"]');
+await signErr.waitFor({ timeout: 5000 });
+check('SignDialog error banner exposes role="alert"', (await signErr.count()) === 1);
+// Verify reverse Shift+Tab wraparound (first focusable -> last focusable) inside SignDialog.
+await signDialog.locator('button.close-btn').focus();
+await page.keyboard.press('Shift+Tab');
+const signWrappedToLast = await page.evaluate(() => {
+  const dlg = document.getElementById('sign-dialog');
+  const lastBtn = dlg?.querySelector('.dialog-footer button.btn-glow');
+  return !!lastBtn && document.activeElement === lastBtn;
+});
+check('Shift+Tab wraps from first to last focusable inside SignDialog', signWrappedToLast);
+// Blur explicitly to document.body to prove window-level Escape works even outside .overlay.
+await page.evaluate(() => {
+  if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+});
+const escapedFromBody = await page.evaluate(() => document.activeElement === document.body);
+await page.keyboard.press('Escape');
+await signDialog.waitFor({ state: 'detached', timeout: 5000 });
+check('window-level Escape from document.body closes SignDialog and restores focus to Sign button',
+  escapedFromBody
+  && (await signDialog.count()) === 0
+  && (await signTrigger.evaluate((el) => document.activeElement === el)));
+
+// Trigger a real polite toast via mock ImportResult to verify ToastItem and 24x24 close button.
+await importTrigger.click();
+await importDialog.waitFor({ timeout: 5000 });
+await importDialog.locator('textarea#import-pem-input').fill(
+  '-----BEGIN GHOSTKEY_CERTIFICATE_V1-----\nAAAA\n-----END GHOSTKEY_CERTIFICATE_V1-----\n'
+  + '-----BEGIN ED25519_SIGNING_KEY_V1-----\nBBBB\n-----END ED25519_SIGNING_KEY_V1-----',
+);
+await importDialog.locator('.dialog-footer button.btn-glow').click();
+const liveToast = politeRegion.locator('.toast.toast-success');
+await liveToast.waitFor({ timeout: 5000 });
+const toastCloseBtn = liveToast.locator('button.toast-close');
+const toastCloseBox = await toastCloseBtn.boundingBox();
+check('live toast renders in polite region with named 24x24px close button and hidden glyph',
+  (await liveToast.getAttribute('role')) === null
+  && (await toastCloseBtn.getAttribute('aria-label')) === 'Dismiss notification'
+  && (await toastCloseBtn.locator('span[aria-hidden="true"]').count()) === 1
+  && !!toastCloseBox && toastCloseBox.width >= 24 && toastCloseBox.height >= 24,
+  toastCloseBox ? `${Math.round(toastCloseBox.width)}x${Math.round(toastCloseBox.height)}` : 'no box');
+await toastCloseBtn.click();
+await liveToast.waitFor({ state: 'detached', timeout: 1500 });
+check('clicking toast close immediately dismisses the toast', (await liveToast.count()) === 0);
+
+// Reduced motion clears both animation-duration and staggered animation-delay on card 1 (80ms default).
+const delayBeforeReduced = await page.evaluate(() => {
+  const card = document.querySelectorAll('.identity-card')[1];
+  return card ? getComputedStyle(card).animationDelay : null;
+});
+await page.emulateMedia({ reducedMotion: 'reduce' });
+const reducedMotion = await page.evaluate(() => {
+  const card = document.querySelectorAll('.identity-card')[1];
+  if (!card) return null;
+  const cs = getComputedStyle(card);
+  return { duration: cs.animationDuration, delay: cs.animationDelay };
+});
+check('prefers-reduced-motion zeroes staggered animation-delay and minimizes animation-duration',
+  delayBeforeReduced !== null
+  && delayBeforeReduced !== '0s'
+  && !!reducedMotion
+  && reducedMotion.delay === '0s'
+  && parseFloat(reducedMotion.duration) <= 0.001,
+  JSON.stringify({ before: delayBeforeReduced, after: reducedMotion }));
+await page.emulateMedia({ reducedMotion: 'no-preference' });
 
 // --- The console must be clean -------------------------------------------
 check('browser console has no errors', consoleErrors.length === 0, consoleErrors.slice(0, 3).join(' | '));

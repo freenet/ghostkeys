@@ -39,15 +39,39 @@ pub fn show(message: impl Into<String>, kind: ToastKind) {
 #[component]
 pub fn ToastContainer() -> Element {
     let toasts = TOASTS.read();
+    let polite_toasts: Vec<Toast> = toasts
+        .iter()
+        .filter(|t| t.kind != ToastKind::Error)
+        .cloned()
+        .collect();
+    let error_toasts: Vec<Toast> = toasts
+        .iter()
+        .filter(|t| t.kind == ToastKind::Error)
+        .cloned()
+        .collect();
 
-    if toasts.is_empty() {
-        return rsx! {};
-    }
-
+    // Keep separate polite and assertive sibling live regions permanently mounted
+    // (never nested inside another aria-live ancestor) so screen readers announce
+    // newly inserted toasts without duplicate or conflicting politeness signals.
     rsx! {
         div { class: "toast-container",
-            for toast in toasts.iter() {
-                ToastItem { toast: toast.clone() }
+            div {
+                class: "toast-region",
+                role: "status",
+                aria_live: "polite",
+                aria_atomic: "false",
+                for toast in polite_toasts {
+                    ToastItem { key: "{toast.id}", toast }
+                }
+            }
+            div {
+                class: "toast-region",
+                role: "alert",
+                aria_live: "assertive",
+                aria_atomic: "false",
+                for toast in error_toasts {
+                    ToastItem { key: "{toast.id}", toast }
+                }
             }
         }
     }
@@ -67,9 +91,12 @@ fn ToastItem(toast: Toast) -> Element {
             class: "{class}",
             span { "{toast.message}" }
             button {
+                r#type: "button",
                 class: "toast-close",
+                title: "Dismiss notification",
+                aria_label: "Dismiss notification",
                 onclick: move |_| TOASTS.write().retain(|t| t.id != id),
-                "\u{00d7}"
+                span { aria_hidden: "true", "\u{00d7}" }
             }
         }
     }
