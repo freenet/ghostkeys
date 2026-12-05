@@ -660,6 +660,20 @@ pub async fn send_request(request: GhostkeyRequest) -> Result<GhostkeyResponse, 
         GhostkeyRequest::MarkBackedUp { fingerprint } => {
             Ok(GhostkeyResponse::BackedUpMarked { fingerprint })
         }
+        // The two example identities that are not backed up, so the browser
+        // suite can drive the Export All -> confirm flow offline.
+        GhostkeyRequest::ExportAllGhostKeys => Ok(GhostkeyResponse::ExportAllResult {
+            keys: ["7bNq2Wft", "Hv5sRe8x"]
+                .into_iter()
+                .map(|fp| ghostkey_common::ExportedGhostKey {
+                    fingerprint: fp.into(),
+                    certificate_pem: "mock".into(),
+                    signing_key_pem: "mock".into(),
+                    label: None,
+                    notary_info: String::new(),
+                })
+                .collect(),
+        }),
         // One identity that cannot sign, so `cargo make dev` shows the warning
         // banner. Reproducing it for real would mean deliberately destroying a
         // signing key.

@@ -55,12 +55,37 @@ pub fn add_ghostkey(info: GhostKeyInfo) {
     }
 }
 
-/// Hand `json` to the browser as a file download. Returns whether a download
-/// was actually triggered.
+/// File name of a single-identity backup.
+fn single_backup_filename(fingerprint: &str) -> String {
+    format!("ghostkey-{fingerprint}.json")
+}
+
+/// File name of an "Export All" backup.
+const ALL_BACKUP_FILENAME: &str = "ghostkeys-backup.json";
+
+/// "1 identity" / "3 identities".
+fn identities_phrase(n: usize) -> String {
+    if n == 1 {
+        "1 identity".to_string()
+    } else {
+        format!("{n} identities")
+    }
+}
+
+/// Hand `json` to the browser as a file download. Returns whether the
+/// browser was handed a download -- NOT whether a file reached the disk, which
+/// a page cannot observe (a "where to save" dialog can still be cancelled).
 ///
 /// The return value matters: `export_all` used to claim success even when no
 /// file was written, and the backup marker must never be set for a backup the
 /// user does not have.
+///
+/// The anchor is attached to the document and the object URL is revoked a
+/// minute later rather than immediately. Detached anchors and immediate revokes
+/// both download correctly in current Chromium, Firefox and WebKit, including
+/// inside the gateway's sandboxed iframe (checked 2026-12, ghostkeys#69), but
+/// they are the two known ways this idiom has failed in older engines, and
+/// keeping a few kilobytes alive for a minute costs nothing.
 #[cfg(target_arch = "wasm32")]
 fn trigger_download(json: &str, filename: &str) -> bool {
     let bag = web_sys::BlobPropertyBag::new();
@@ -84,9 +109,17 @@ fn trigger_download(json: &str, filename: &str) -> bool {
     };
     let _ = a.set_attribute("href", &url);
     let _ = a.set_attribute("download", filename);
+    let _ = a.set_attribute("style", "display:none");
     let a: web_sys::HtmlElement = a.unchecked_into();
+    let attached = doc.body().is_some_and(|b| b.append_child(&a).is_ok());
     a.click();
-    let _ = web_sys::Url::revoke_object_url(&url);
+    if attached {
+        a.remove();
+    }
+    wasm_bindgen_futures::spawn_local(async move {
+        gloo_timers::future::sleep(std::time::Duration::from_secs(60)).await;
+        let _ = web_sys::Url::revoke_object_url(&url);
+    });
     true
 }
 
@@ -166,7 +199,8 @@ fn export_one(fingerprint: String, mut on_downloaded: Signal<Option<String>>) {
                     notary_info,
                 };
                 let json = serde_json::to_string_pretty(&exported).unwrap_or_default();
-                if trigger_download(&json, &format!("ghostkey-{fingerprint}.json")) {
+                let filename = single_backup_filename(&fingerprint);
+                if trigger_download(&json, &filename) {
                     on_downloaded.set(Some(fingerprint));
                 } else {
                     toast::show("Could not save the backup file", ToastKind::Error);
@@ -210,11 +244,10 @@ fn export_all() {
                     return;
                 }
                 let json = serde_json::to_string_pretty(&keys).unwrap_or_default();
-                if trigger_download(&json, "ghostkeys-backup.json") {
-                    toast::show(
-                        format!("Exported {} ghostkey(s)", keys.len()),
-                        ToastKind::Success,
-                    );
+                if trigger_download(&json, ALL_BACKUP_FILENAME) {
+                    // No success toast: the page only knows the browser was
+                    // handed the file, not that it reached the disk. The
+                    // confirmation bar says what happened and what to do.
                     *CONFIRM_EXPORT_ALL.write() =
                         Some(keys.into_iter().map(|k| k.fingerprint).collect());
                 } else {
@@ -411,8 +444,9 @@ pub fn GhostKeyList() -> Element {
 
             if let Some(pending) = confirm_all.as_ref() {
                 div { class: "backup-nag",
-                    span { class: "backup-nag-text",
-                        "Downloaded {pending.len()} identity(s). Confirm you still have the file and the reminders will clear."
+                    WhereIsTheFile {
+                        what: identities_phrase(pending.len()),
+                        filename: ALL_BACKUP_FILENAME.to_string(),
                     }
                     button {
                         class: "action-btn action-backup",
@@ -424,7 +458,12 @@ pub fn GhostKeyList() -> Element {
                                 spawn(async move { mark_backed_up(fps).await });
                             }
                         },
-                        "I have the file"
+                        "I found the file"
+                    }
+                    button {
+                        class: "action-btn",
+                        onclick: move |_| export_all(),
+                        "Download again"
                     }
                     button {
                         class: "action-btn",
@@ -474,6 +513,24 @@ pub fn GhostKeyList() -> Element {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Shown once the browser has been handed a backup file, until the user says
+/// they found it.
+///
+/// Names the file and says where browsers put it. The page cannot see whether
+/// the file reached the disk, so this never says it did: a user told only
+/// "Downloaded ... confirm you still have the file" could not find it and had
+/// no name to search for (ghostkeys#69).
+#[component]
+fn WhereIsTheFile(what: String, filename: String) -> Element {
+    rsx! {
+        span { class: "backup-nag-text",
+            "Your browser was asked to save {what} as "
+            code { class: "backup-filename", "{filename}" }
+            ". It normally goes to your Downloads folder; on Windows, Ctrl+J opens the browser's download list. Find the file, then confirm here."
         }
     }
 }
@@ -693,8 +750,9 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                 if !info.backed_up {
                     div { class: "backup-nag",
                         if is_downloaded {
-                            span { class: "backup-nag-text",
-                                "Downloaded. Confirm you still have the file — this reminder is the only thing standing between a lost node and a lost identity."
+                            WhereIsTheFile {
+                                what: "this identity".to_string(),
+                                filename: single_backup_filename(&info.fingerprint),
                             }
                             button {
                                 class: "action-btn action-backup",
@@ -705,7 +763,15 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                                         spawn(async move { mark_backed_up(vec![fp]).await });
                                     }
                                 },
-                                "I have the file"
+                                "I found the file"
+                            }
+                            button {
+                                class: "action-btn",
+                                onclick: {
+                                    let fp = fp_for_backup.clone();
+                                    move |_| export_one(fp.clone(), downloaded)
+                                },
+                                "Download again"
                             }
                         } else {
                             span { class: "backup-nag-text",
@@ -777,5 +843,25 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The confirmation text tells the user which file to look for, so the
+    /// names it shows must be the names the download actually used.
+    #[test]
+    fn backup_filenames() {
+        assert_eq!(single_backup_filename("7bNq2Wft"), "ghostkey-7bNq2Wft.json");
+        assert_eq!(ALL_BACKUP_FILENAME, "ghostkeys-backup.json");
+    }
+
+    #[test]
+    fn identities_phrase_is_pluralised() {
+        assert_eq!(identities_phrase(1), "1 identity");
+        assert_eq!(identities_phrase(2), "2 identities");
+        assert_eq!(identities_phrase(0), "0 identities");
     }
 }
