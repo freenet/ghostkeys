@@ -1,34 +1,14 @@
 name: Check delegate migration
 
 on:
+  # Every PR, deliberately unfiltered. `check-migration` is a REQUIRED check
+  # in the "Ensure CI passes before merge" ruleset, and a required check that
+  # never reports blocks the merge forever: with a `paths:` filter here, any
+  # PR outside it (UI, README, dependabot config) could only land by bypass
+  # (ghostkeys#57). The paths that can re-key the delegate, and why, are in
+  # .claude/rules/delegate-migration.md; running on all PRs also means a path
+  # missing from that list can no longer skip this check. Costs about a minute.
   pull_request:
-    paths:
-      - 'delegates/**'
-      - 'common/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      # rust-toolchain.toml belongs here for the same reason as the rest: its
-      # own comment says a different rustc produces different WASM bytes and
-      # therefore a different delegate key, which "silently orphans every
-      # user's data". Without it, a toolchain-bump-only PR re-keys the
-      # delegate and skips this guard entirely.
-      - 'rust-toolchain.toml'
-      # Both of these change the emitted WASM bytes, and therefore the
-      # delegate key, without touching any path above: the build script sets
-      # the registry remap that keeps the key machine-independent, and cargo
-      # config carries flags and the target dir. Omitting them let a re-key
-      # skip this guard for the same reason rust-toolchain.toml did.
-      - '.cargo/config.toml'
-      - 'scripts/build-delegate.sh'
-      # The guard's main job is catching a PR that drops a recorded entry, and
-      # a PR can drop one by editing nothing but this file.
-      - 'legacy_delegates.toml'
-      # The published ghostkey-common. It is not compiled into the delegate
-      # (its src/ mirrors common/, which is, and is listed above), but this
-      # check is REQUIRED by the branch ruleset, and a required
-      # check that never reports blocks the merge: without this line a release
-      # PR that only bumps crates-io/ghostkey-common/Cargo.toml could not land.
-      - 'crates-io/**'
 
 jobs:
   check-migration:
@@ -47,8 +27,7 @@ jobs:
       # already resolved to the pinned channel either way (checked: with a
       # `rust-toolchain.toml` present, `rustc --version` reports the pinned
       # version while `rustup default` reports stable). The pin is
-      # belt-and-braces, not a bug fix — the real gap this commit closes is the
-      # path filter below.
+      # belt-and-braces, not a bug fix.
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: wasm32-unknown-unknown

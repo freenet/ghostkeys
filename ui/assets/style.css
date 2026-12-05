@@ -485,6 +485,15 @@ body {
     flex: 1 1 14rem;
 }
 
+/* The name the user has to search for, so it must stand out from the prose
+   and be copyable whole. */
+.backup-filename {
+    font-family: var(--mono);
+    color: var(--text-bright);
+    overflow-wrap: anywhere;
+    user-select: all;
+}
+
 .action-backup {
     color: var(--accent-warm) !important;
     border-color: rgba(232, 160, 96, 0.3) !important;

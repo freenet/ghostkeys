@@ -660,6 +660,20 @@ pub async fn send_request(request: GhostkeyRequest) -> Result<GhostkeyResponse, 
         GhostkeyRequest::MarkBackedUp { fingerprint } => {
             Ok(GhostkeyResponse::BackedUpMarked { fingerprint })
         }
+        // Every listed identity, as the real delegate does, so the browser
+        // suite can drive the Export All -> confirm flow offline.
+        GhostkeyRequest::ExportAllGhostKeys => Ok(GhostkeyResponse::ExportAllResult {
+            keys: dioxus::prelude::ReadableExt::peek(&crate::components::ghostkey_list::GHOSTKEYS)
+                .iter()
+                .map(|k| ghostkey_common::ExportedGhostKey {
+                    fingerprint: k.fingerprint.clone(),
+                    certificate_pem: "mock".into(),
+                    signing_key_pem: "mock".into(),
+                    label: k.label.clone(),
+                    notary_info: k.notary_info.clone(),
+                })
+                .collect(),
+        }),
         // One identity that cannot sign, so `cargo make dev` shows the warning
         // banner. Reproducing it for real would mean deliberately destroying a
         // signing key.

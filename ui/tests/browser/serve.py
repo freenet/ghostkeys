@@ -4,6 +4,8 @@ applies to sandboxed webapp content.
 
 A plain static server is not a faithful stand-in. The gateway sends
 
+    sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox
+            allow-downloads allow-modals
     default-src <origin> 'unsafe-inline' 'unsafe-eval' blob: data:;
     connect-src <origin> blob: data:
 
@@ -29,9 +31,19 @@ class CspHandler(SimpleHTTPRequestHandler):
         origin = f"http://{self.headers.get('Host', '127.0.0.1')}"
         self.send_header(
             "Content-Security-Policy",
+            # The `sandbox` directive is the gateway's CONTRACT_CONTENT_SANDBOX_CSP,
+            # so downloads (ghostkeys#69) are exercised in the sandbox real
+            # users get, not in an unsandboxed page.
+            "sandbox allow-scripts allow-forms allow-popups "
+            "allow-popups-to-escape-sandbox allow-downloads allow-modals; "
             f"default-src {origin} 'unsafe-inline' 'unsafe-eval' blob: data:; "
             f"connect-src {origin} blob: data:",
         )
+        # The sandbox makes the page an opaque (null) origin, so its own
+        # subresource fetches (the WASM, JS) are cross-origin. The gateway's
+        # `add_sandbox_cors_headers` sends these for exactly that reason.
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("X-Content-Type-Options", "nosniff")
         super().end_headers()
 
     def log_message(self, *args):

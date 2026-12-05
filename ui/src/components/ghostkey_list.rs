@@ -55,12 +55,90 @@ pub fn add_ghostkey(info: GhostKeyInfo) {
     }
 }
 
-/// Hand `json` to the browser as a file download. Returns whether a download
-/// was actually triggered.
+/// File name of a single-identity backup.
+///
+/// Every download gets a fresh name. Browsers never overwrite: a second
+/// `ghostkeys-backup.json` lands as `ghostkeys-backup (1).json`, so a
+/// confirmation naming the bare file would send the user to the OLDER copy,
+/// which may lack identities added since -- and confirming it would mark them
+/// backed up (review of ghostkeys#70). A unique name means the file the
+/// confirmation names is the file it is asking about.
+fn single_backup_filename(fingerprint: &str, stamp: &str) -> String {
+    format!("ghostkey-{fingerprint}-{stamp}.json")
+}
+
+/// File name of an "Export All" backup. See `single_backup_filename`.
+fn all_backup_filename(stamp: &str) -> String {
+    format!("ghostkeys-backup-{stamp}.json")
+}
+
+/// A stamp for the next backup file name: local time as `YYYY-MM-DD-HHMMSS`,
+/// never repeated within a page session.
+#[cfg(target_arch = "wasm32")]
+fn backup_stamp() -> String {
+    thread_local! {
+        static LAST: std::cell::RefCell<(String, u32)> = const {
+            std::cell::RefCell::new((String::new(), 0))
+        };
+    }
+    let d = js_sys::Date::new_0();
+    let now = format!(
+        "{:04}-{:02}-{:02}-{:02}{:02}{:02}",
+        d.get_full_year(),
+        d.get_month() + 1,
+        d.get_date(),
+        d.get_hours(),
+        d.get_minutes(),
+        d.get_seconds()
+    );
+    LAST.with(|last| next_stamp(&mut last.borrow_mut(), now))
+}
+
+/// Off wasm nothing is downloaded (see `trigger_download`), so the name is
+/// never shown.
+#[cfg(not(target_arch = "wasm32"))]
+fn backup_stamp() -> String {
+    String::new()
+}
+
+/// `now`, or `now-2`, `now-3`... if `now` was already handed out.
+///
+/// Seconds alone collide when two downloads land in the same second, and a
+/// collision is exactly what makes the browser save "name (1).json" while the
+/// confirmation names the older file.
+fn next_stamp(last: &mut (String, u32), now: String) -> String {
+    if last.0 == now {
+        last.1 += 1;
+        format!("{now}-{}", last.1)
+    } else {
+        *last = (now.clone(), 1);
+        now
+    }
+}
+
+/// "1 identity" / "3 identities".
+fn identities_phrase(n: usize) -> String {
+    if n == 1 {
+        "1 identity".to_string()
+    } else {
+        format!("{n} identities")
+    }
+}
+
+/// Hand `json` to the browser as a file download. Returns whether the
+/// browser was handed a download -- NOT whether a file reached the disk, which
+/// a page cannot observe (a "where to save" dialog can still be cancelled).
 ///
 /// The return value matters: `export_all` used to claim success even when no
 /// file was written, and the backup marker must never be set for a backup the
 /// user does not have.
+///
+/// The anchor is attached to the document and the object URL is revoked a
+/// minute later rather than immediately. Detached anchors and immediate revokes
+/// both download correctly in current Chromium, Firefox and WebKit, including
+/// inside the gateway's sandboxed iframe (checked 2026-12, ghostkeys#69), but
+/// they are the two known ways this idiom has failed in older engines, and
+/// keeping a few kilobytes alive for a minute costs nothing.
 #[cfg(target_arch = "wasm32")]
 fn trigger_download(json: &str, filename: &str) -> bool {
     let bag = web_sys::BlobPropertyBag::new();
@@ -84,9 +162,17 @@ fn trigger_download(json: &str, filename: &str) -> bool {
     };
     let _ = a.set_attribute("href", &url);
     let _ = a.set_attribute("download", filename);
+    let _ = a.set_attribute("style", "display:none");
     let a: web_sys::HtmlElement = a.unchecked_into();
+    let attached = doc.body().is_some_and(|b| b.append_child(&a).is_ok());
     a.click();
-    let _ = web_sys::Url::revoke_object_url(&url);
+    if attached {
+        a.remove();
+    }
+    wasm_bindgen_futures::spawn_local(async move {
+        gloo_timers::future::sleep(std::time::Duration::from_secs(60)).await;
+        let _ = web_sys::Url::revoke_object_url(&url);
+    });
     true
 }
 
@@ -100,9 +186,10 @@ fn trigger_download(_json: &str, _filename: &str) -> bool {
 /// Tell the delegate the user now holds a copy of these identities outside
 /// the vault, and clear their reminders locally.
 ///
-/// Only ever called after a download actually fired: a marker set for a
-/// backup that was never written would silence the one warning standing
-/// between the user and a lost key.
+/// Only ever called from an explicit "I found the file" click, never from a
+/// download: the page cannot tell whether a file reached the disk, and a
+/// marker set for a backup the user does not have would silence the one
+/// warning standing between them and a lost key.
 async fn mark_backed_up(fingerprints: Vec<String>) {
     for fp in fingerprints {
         let marked = matches!(
@@ -131,7 +218,7 @@ async fn mark_backed_up(fingerprints: Vec<String>) {
 /// with no backup, which is the one failure that costs the key, so the marker
 /// is set only when the user says the copy exists. `on_downloaded` fires when
 /// the browser took the file, which is when it becomes reasonable to ask.
-fn export_one(fingerprint: String, mut on_downloaded: Signal<Option<String>>) {
+fn export_one(fingerprint: String, mut on_downloaded: Signal<Option<(String, String)>>) {
     spawn(async move {
         use super::toast::{self, ToastKind};
 
@@ -166,8 +253,9 @@ fn export_one(fingerprint: String, mut on_downloaded: Signal<Option<String>>) {
                     notary_info,
                 };
                 let json = serde_json::to_string_pretty(&exported).unwrap_or_default();
-                if trigger_download(&json, &format!("ghostkey-{fingerprint}.json")) {
-                    on_downloaded.set(Some(fingerprint));
+                let filename = single_backup_filename(&fingerprint, &backup_stamp());
+                if trigger_download(&json, &filename) {
+                    on_downloaded.set(Some((fingerprint, filename)));
                 } else {
                     toast::show("Could not save the backup file", ToastKind::Error);
                 }
@@ -197,8 +285,14 @@ fn export_one(fingerprint: String, mut on_downloaded: Signal<Option<String>>) {
     });
 }
 
-fn export_all() {
-    spawn(async {
+/// Export every identity. `retry` is the confirmation bar's "Download again".
+fn export_all(retry: bool) {
+    // Bumped whenever the user resolves the bar. A "Download again" still
+    // waiting on the delegate (its prompt can take a while) must not hand over
+    // a file, or re-open the bar, for a backup the user has since confirmed or
+    // dismissed. A fresh "Export All" click is always honoured.
+    let generation = *EXPORT_ALL_RESOLVED.peek();
+    spawn(async move {
         use super::toast::{self, ToastKind};
 
         let result = crate::api::delegate::send_request(GhostkeyRequest::ExportAllGhostKeys).await;
@@ -210,13 +304,22 @@ fn export_all() {
                     return;
                 }
                 let json = serde_json::to_string_pretty(&keys).unwrap_or_default();
-                if trigger_download(&json, "ghostkeys-backup.json") {
-                    toast::show(
-                        format!("Exported {} ghostkey(s)", keys.len()),
-                        ToastKind::Success,
-                    );
-                    *CONFIRM_EXPORT_ALL.write() =
-                        Some(keys.into_iter().map(|k| k.fingerprint).collect());
+                if retry && *EXPORT_ALL_RESOLVED.peek() != generation {
+                    return;
+                }
+                let filename = all_backup_filename(&backup_stamp());
+                if trigger_download(&json, &filename) {
+                    // No success toast: the page only knows the browser was
+                    // handed the file, not that it reached the disk. The
+                    // confirmation bar says what happened and what to do.
+                    //
+                    // Replacing any earlier pending export is right: the bar
+                    // now names this file, and these are exactly the
+                    // identities it holds.
+                    *CONFIRM_EXPORT_ALL.write() = Some(PendingExportAll {
+                        fingerprints: keys.into_iter().map(|k| k.fingerprint).collect(),
+                        filename,
+                    });
                 } else {
                     // Previously this reported success regardless, so a
                     // failed download looked like a completed backup.
@@ -248,9 +351,27 @@ fn export_all() {
     });
 }
 
-/// Fingerprints in a just-downloaded full export, awaiting the user's word
-/// that the file exists. `Some(..)` renders the confirmation bar.
-static CONFIRM_EXPORT_ALL: GlobalSignal<Option<Vec<String>>> = GlobalSignal::new(|| None);
+/// A full export the browser was handed, awaiting the user's word that they
+/// found the file. `Some(..)` renders the confirmation bar.
+static CONFIRM_EXPORT_ALL: GlobalSignal<Option<PendingExportAll>> = GlobalSignal::new(|| None);
+
+/// How many times the user has resolved the Export All bar (confirmed or
+/// dismissed). See `export_all`.
+static EXPORT_ALL_RESOLVED: GlobalSignal<u64> = GlobalSignal::new(|| 0);
+
+/// Close the Export All bar on the user's say-so.
+fn resolve_export_all() {
+    *EXPORT_ALL_RESOLVED.write() += 1;
+    *CONFIRM_EXPORT_ALL.write() = None;
+}
+
+#[derive(Clone, PartialEq)]
+struct PendingExportAll {
+    /// The identities in that file, and so the ones confirming marks.
+    fingerprints: Vec<String>,
+    /// The name the browser was asked to save it under.
+    filename: String,
+}
 
 /// A validated contract instance id to offer the user a way back to, set once
 /// a key imported from a purchase link has actually landed in the delegate.
@@ -353,7 +474,7 @@ pub fn GhostKeyList() -> Element {
                 div { class: "header-actions",
                     button {
                         class: "action-btn",
-                        onclick: move |_| export_all(),
+                        onclick: move |_| export_all(false),
                         "Export All"
                     }
                     button {
@@ -411,24 +532,30 @@ pub fn GhostKeyList() -> Element {
 
             if let Some(pending) = confirm_all.as_ref() {
                 div { class: "backup-nag",
-                    span { class: "backup-nag-text",
-                        "Downloaded {pending.len()} identity(s). Confirm you still have the file and the reminders will clear."
+                    WhereIsTheFile {
+                        what: identities_phrase(pending.fingerprints.len()),
+                        filename: pending.filename.clone(),
                     }
                     button {
                         class: "action-btn action-backup",
                         onclick: {
-                            let fps = pending.clone();
+                            let fps = pending.fingerprints.clone();
                             move |_| {
                                 let fps = fps.clone();
-                                *CONFIRM_EXPORT_ALL.write() = None;
+                                resolve_export_all();
                                 spawn(async move { mark_backed_up(fps).await });
                             }
                         },
-                        "I have the file"
+                        "I found the file"
                     }
                     button {
                         class: "action-btn",
-                        onclick: move |_| *CONFIRM_EXPORT_ALL.write() = None,
+                        onclick: move |_| export_all(true),
+                        "Download again"
+                    }
+                    button {
+                        class: "action-btn",
+                        onclick: move |_| resolve_export_all(),
                         "Dismiss"
                     }
                 }
@@ -474,6 +601,24 @@ pub fn GhostKeyList() -> Element {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Shown once the browser has been handed a backup file, until the user says
+/// they found it.
+///
+/// Names the file and says where browsers put it. The page cannot see whether
+/// the file reached the disk, so this never says it did: a user told only
+/// "Downloaded ... confirm you still have the file" could not find it and had
+/// no name to search for (ghostkeys#69).
+#[component]
+fn WhereIsTheFile(what: String, filename: String) -> Element {
+    rsx! {
+        span { class: "backup-nag-text",
+            "Your browser was asked to save {what} as "
+            code { class: "backup-filename", "{filename}" }
+            ". Unless it asked you where to save it, look in your Downloads folder or your browser's downloads list (Ctrl+J on Windows). Find the file, then confirm here."
         }
     }
 }
@@ -600,11 +745,14 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
     // flag could land on a card that was never downloaded and offer to mark it
     // backed up. Comparing against the card's own fingerprint makes that
     // impossible regardless of how the list moves.
-    let downloaded = use_signal(|| None::<String>);
-    let is_downloaded = downloaded
+    // Paired with the file name the browser was asked to use, which the
+    // confirmation shows.
+    let downloaded = use_signal(|| None::<(String, String)>);
+    let downloaded_as = downloaded
         .read()
-        .as_deref()
-        .is_some_and(|fp| fp == info.fingerprint);
+        .as_ref()
+        .filter(|(fp, _)| *fp == info.fingerprint)
+        .map(|(_, name)| name.clone());
 
     rsx! {
         div {
@@ -692,9 +840,10 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
 
                 if !info.backed_up {
                     div { class: "backup-nag",
-                        if is_downloaded {
-                            span { class: "backup-nag-text",
-                                "Downloaded. Confirm you still have the file — this reminder is the only thing standing between a lost node and a lost identity."
+                        if let Some(filename) = downloaded_as {
+                            WhereIsTheFile {
+                                what: "this identity".to_string(),
+                                filename,
                             }
                             button {
                                 class: "action-btn action-backup",
@@ -705,7 +854,15 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                                         spawn(async move { mark_backed_up(vec![fp]).await });
                                     }
                                 },
-                                "I have the file"
+                                "I found the file"
+                            }
+                            button {
+                                class: "action-btn",
+                                onclick: {
+                                    let fp = fp_for_backup.clone();
+                                    move |_| export_one(fp.clone(), downloaded)
+                                },
+                                "Download again"
                             }
                         } else {
                             span { class: "backup-nag-text",
@@ -777,5 +934,45 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each download is named by time so a repeat never collides with an
+    /// older file (browsers would save it as "name (1).json" and the
+    /// confirmation would point at the older copy). The browser suite checks
+    /// that the name shown is the name downloaded.
+    #[test]
+    fn backup_filenames() {
+        assert_eq!(
+            single_backup_filename("7bNq2Wft", "2026-12-04-235912"),
+            "ghostkey-7bNq2Wft-2026-12-04-235912.json"
+        );
+        assert_eq!(
+            all_backup_filename("2026-12-04-235912"),
+            "ghostkeys-backup-2026-12-04-235912.json"
+        );
+    }
+
+    #[test]
+    fn stamps_never_repeat() {
+        let mut last = (String::new(), 0);
+        let t = "2026-12-04-235912".to_string();
+        assert_eq!(next_stamp(&mut last, t.clone()), t);
+        assert_eq!(next_stamp(&mut last, t.clone()), format!("{t}-2"));
+        assert_eq!(next_stamp(&mut last, t.clone()), format!("{t}-3"));
+        let u = "2026-12-04-235913".to_string();
+        assert_eq!(next_stamp(&mut last, u.clone()), u);
+        assert_eq!(next_stamp(&mut last, u.clone()), format!("{u}-2"));
+    }
+
+    #[test]
+    fn identities_phrase_is_pluralised() {
+        assert_eq!(identities_phrase(1), "1 identity");
+        assert_eq!(identities_phrase(2), "2 identities");
+        assert_eq!(identities_phrase(0), "0 identities");
     }
 }

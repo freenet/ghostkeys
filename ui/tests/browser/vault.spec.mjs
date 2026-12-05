@@ -2,6 +2,7 @@
 // see this: rendering a component tree in a native test does not exercise the
 // compiled bundle, its event handlers, or its assets.
 import { chromium } from 'playwright';
+import fs from 'node:fs';
 
 // The bundle's asset paths are absolute under the gateway's contract path,
 // so the harness serves it there rather than at `/`.
@@ -13,6 +14,10 @@ if (!VAULT_URL) {
   process.exit(2);
 }
 const results = [];
+async function readDownload(d) {
+  const p = await d.path();
+  return p ? fs.readFileSync(p, 'utf8') : '';
+}
 function check(name, ok, detail = '') {
   results.push({ name, ok, detail });
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ` -- ${detail}` : ''}`);
@@ -31,6 +36,10 @@ page.on('pageerror', (e) => consoleErrors.push(`pageerror: ${e.message}`));
 
 await page.goto(VAULT_URL, { waitUntil: 'networkidle' });
 await page.waitForSelector('.identity-card', { timeout: 20000 });
+
+// Downloads are only meaningful here if the page really is sandboxed the way
+// the gateway sandboxes it: an opaque origin.
+check('page runs as an opaque (sandboxed) origin', (await page.evaluate(() => window.origin)) === 'null');
 
 // --- The three example identities render ---------------------------------
 const cards = await page.locator('.identity-card').count();
@@ -99,22 +108,79 @@ check('Sign action still visible under the nag', actionsVisible);
 // --- Backing up is two steps: the marker must not be set by a download ---
 // A browser gives no signal that a file reached the disk, so clicking "Back up"
 // alone must never clear the reminder -- that is the failure that costs the key.
-await backupBtn.click();
-await page.waitForTimeout(600);
-const confirmBtn = unbackedCard.locator('button', { hasText: 'I have the file' });
+// The download itself is asserted, not just the UI that follows it. The page
+// is served under the gateway's sandbox CSP (an opaque origin, checked at the
+// top), though as a top-level page rather than inside the shell's iframe.
+const SINGLE_NAME = /^ghostkey-7bNq2Wft-(\d{4}-\d{2}-\d{2})-\d{6}(-\d+)?\.json$/;
+const ALL_NAME = /^ghostkeys-backup-(\d{4}-\d{2}-\d{2})-\d{6}(-\d+)?\.json$/;
+// The stamp is the page's local date (checked either side of the download so
+// a midnight rollover cannot fail it).
+const localDate = () => page.evaluate(() => {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+});
+async function readJson(d) {
+  try { return JSON.parse(await readDownload(d)); } catch { return null; }
+}
+// The confirmation must say the browser was asked, and must never report
+// that the file was downloaded or saved: the page cannot observe either.
+const HONEST = (t) => /^Your browser was asked to save /.test(t)
+  && !/\bdownloaded\b/i.test(t) && !/\bsaved\b/i.test(t);
+const dateBefore = await localDate();
+const [oneDl] = await Promise.all([page.waitForEvent('download', { timeout: 10000 }), backupBtn.click()]);
+const dateAfter = await localDate();
+const oneMatch = SINGLE_NAME.exec(oneDl.suggestedFilename());
+check('Back up hands the browser a dated single-key file', !!oneMatch, oneDl.suggestedFilename());
+check('the file is dated today, local time',
+  !!oneMatch && [dateBefore, dateAfter].includes(oneMatch[1]), oneDl.suggestedFilename());
+const oneJson = await readJson(oneDl);
+check('the single-key file holds that key',
+  !!oneJson && oneJson.fingerprint === '7bNq2Wft' && !!oneJson.signing_key_pem, JSON.stringify(oneJson)?.slice(0, 60));
+const confirmBtn = unbackedCard.locator('button', { hasText: 'I found the file' });
+await confirmBtn.waitFor({ timeout: 5000 }).catch(() => {});
 check('download swaps the nag to an explicit confirmation', (await confirmBtn.count()) === 1);
 check('the nag is still showing before confirmation',
   (await unbackedCard.locator('.backup-nag').count()) === 1);
 const confirmText = await unbackedCard.locator('.backup-nag-text').innerText();
-check('confirmation asks about the file, not the click',
-  /have the file|still have/i.test(confirmText), confirmText.slice(0, 60));
+// ghostkeys#69: a user told only "Downloaded. Confirm you still have the
+// file" had no name to search for and no idea where to look.
+check('confirmation names exactly the file the browser was given',
+  confirmText.includes(oneDl.suggestedFilename()), confirmText.slice(0, 90));
+check('confirmation says where browsers put it',
+  /Downloads folder/.test(confirmText) && /Ctrl\+J/.test(confirmText), confirmText);
+check('confirmation does not claim the file reached the disk', HONEST(confirmText), confirmText.slice(0, 60));
+check('no success toast claims a backup',
+  (await page.locator('.toast-success').count()) === 0);
+
+// A user who cannot find the file must be able to get it again from here.
+const againBtn = unbackedCard.locator('button', { hasText: 'Download again' });
+check('confirmation offers to download again', (await againBtn.count()) === 1);
+const [againDl] = await Promise.all([page.waitForEvent('download', { timeout: 10000 }), againBtn.click()]);
+check('Download again hands over the same key again',
+  SINGLE_NAME.test(againDl.suggestedFilename()), againDl.suggestedFilename());
+// Without distinct names the browser saves "name (1).json" and the
+// confirmation would point at the older file. The mock answers at once, so
+// the two usually land in the same second -- the case that matters -- but not
+// always; `stamps_never_repeat` pins the de-duplication itself.
+check('the second download gets a different name',
+  againDl.suggestedFilename() !== oneDl.suggestedFilename(), againDl.suggestedFilename());
+await page.waitForFunction((name) => [...document.querySelectorAll('.backup-nag-text')]
+  .some((e) => e.innerText.includes(name)), againDl.suggestedFilename(), { timeout: 5000 }).catch(() => {});
+check('after downloading again, the confirmation names the newest file',
+  (await unbackedCard.locator('.backup-nag-text').innerText()).includes(againDl.suggestedFilename()));
+check('downloading again does not clear the reminder',
+  (await unbackedCard.locator('.backup-nag').count()) === 1
+  && (await confirmBtn.count()) === 1);
 
 // The confirm prompt must belong to the key that was downloaded, and to no
 // other. Dioxus reuses component state across re-renders, so a flag that was
 // not bound to a fingerprint could offer to mark a different key backed up.
 const otherCard = page.locator('.identity-card', { has: page.locator('code', { hasText: 'Hv5sRe8x' }) });
 check('the other card is not offering to confirm a file it never downloaded',
-  (await otherCard.locator('button', { hasText: 'I have the file' }).count()) === 0);
+  (await otherCard.locator('button', { hasText: 'I found the file' }).count()) === 0);
+check('the other card still offers its own Back up',
+  (await otherCard.locator('button.action-backup', { hasText: 'Back up' }).count()) === 1);
 
 // Confirming is what clears it -- and only for the key confirmed.
 await confirmBtn.click();
@@ -147,6 +213,61 @@ const stillNagging = page.locator('.identity-card', { has: page.locator('code', 
 const narrowBtnVisible = await stillNagging.locator('button.action-backup').isVisible();
 check('Back up button still reachable at 380px', narrowBtnVisible);
 await page.setViewportSize({ width: 1280, height: 900 });
+
+// --- Export All: same honesty, for the whole vault -----------------------
+// Fresh page, so two identities still need backing up and confirming has to
+// clear both. The example stub exports every listed identity (3), like the
+// delegate.
+await page.reload({ waitUntil: 'networkidle' });
+await page.waitForSelector('.identity-card', { timeout: 20000 });
+check('after reload, two identities nag again', (await page.locator('.backup-nag').count()) === 2);
+const allBar = page.locator('.vault-section > .backup-nag');
+async function exportAll(trigger) {
+  const [d] = await Promise.all([page.waitForEvent('download', { timeout: 10000 }), trigger.click()]);
+  await allBar.waitFor({ timeout: 5000 }).catch(() => {});
+  return d;
+}
+const exportAllBtn = page.locator('button', { hasText: 'Export All' });
+const allDl = await exportAll(exportAllBtn);
+check('Export All hands the browser a dated full backup',
+  ALL_NAME.test(allDl.suggestedFilename()), allDl.suggestedFilename());
+const allJson = await readJson(allDl);
+check('the full backup holds every identity',
+  Array.isArray(allJson) && ['3xKm9Rvp', '7bNq2Wft', 'Hv5sRe8x'].every((fp) => allJson.some((k) => k.fingerprint === fp)),
+  JSON.stringify(allJson)?.slice(0, 60));
+check('Export All shows one confirmation bar', (await allBar.count()) === 1);
+const allText = await allBar.locator('.backup-nag-text').innerText();
+check('Export All bar names exactly that file and counts correctly',
+  allText.includes(allDl.suggestedFilename()) && allText.includes('3 identities'), allText.slice(0, 90));
+check('Export All bar says where browsers put it',
+  /Downloads folder/.test(allText) && /Ctrl\+J/.test(allText), allText);
+check('Export All bar does not claim the file reached the disk', HONEST(allText), allText.slice(0, 60));
+check('no "identity(s)"', !allText.includes('identity(s)'));
+check('Export All raises no success toast', (await page.locator('.toast-success').count()) === 0);
+
+// Dismissing is not confirming.
+await allBar.locator('button', { hasText: 'Dismiss' }).click();
+await allBar.waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
+check('Dismiss hides the bar', (await allBar.count()) === 0);
+check('Dismiss leaves both reminders in place', (await page.locator('.backup-nag').count()) === 2);
+
+const allSecond = await exportAll(exportAllBtn);
+const allAgain = await exportAll(allBar.locator('button', { hasText: 'Download again' }));
+check('Export All bar can download again', ALL_NAME.test(allAgain.suggestedFilename()), allAgain.suggestedFilename());
+check('each full export gets a different name',
+  new Set([allDl, allSecond, allAgain].map((d) => d.suggestedFilename())).size === 3);
+await page.waitForFunction((name) => {
+  const e = document.querySelector('.vault-section > .backup-nag .backup-nag-text');
+  return e && e.innerText.includes(name);
+}, allAgain.suggestedFilename(), { timeout: 5000 }).catch(() => {});
+check('after downloading again, the bar names the newest file',
+  (await allBar.locator('.backup-nag-text').innerText()).includes(allAgain.suggestedFilename()));
+check('card reminders survive the full export until confirmed',
+  (await page.locator('.identity-card .backup-nag').count()) === 2);
+await allBar.locator('button', { hasText: 'I found the file' }).click();
+await page.waitForFunction(() => document.querySelectorAll('.backup-nag').length === 0, null, { timeout: 5000 }).catch(() => {});
+check('confirming the full export clears both reminders',
+  (await page.locator('.backup-nag').count()) === 0);
 
 // --- The console must be clean -------------------------------------------
 check('browser console has no errors', consoleErrors.length === 0, consoleErrors.slice(0, 3).join(' | '));
