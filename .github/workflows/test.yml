@@ -232,11 +232,11 @@ jobs:
   #
   #   * check-migration.yml is `pull_request` only. This gate also has to run on
   #     push-to-main, because that is the tree publish-pointer-records.sh reads.
-  #   * check-migration.yml is path-filtered. That filter is carefully
-  #     maintained, and it is exactly the kind of thing that goes stale: a path
-  #     nobody listed re-keys the delegate and the gate does not run at all.
-  #     This workflow has no path filter, so the gate cannot be skipped by
-  #     forgetting to add a path — it can only be skipped by deleting the job.
+  #   * check-migration.yml used to be path-filtered (dropped for ghostkeys#57),
+  #     and a filter is exactly the kind of thing that goes stale: a path nobody
+  #     listed re-keys the delegate and the gate does not run at all. This
+  #     workflow has never had one, so the gate cannot be skipped by forgetting
+  #     to add a path — it can only be skipped by deleting the job.
   #   * pointer-records.toml can go stale from an edit to itself, which is not a
   #     delegate path under any reading.
   #
