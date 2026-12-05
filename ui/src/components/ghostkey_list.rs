@@ -527,6 +527,7 @@ pub fn GhostKeyList() -> Element {
                         "Return to {short_id(&target.contract_id)}"
                     }
                     button {
+                        r#type: "button",
                         class: "action-btn",
                         onclick: move |_| *RETURN_TO.write() = None,
                         "Stay here"

@@ -258,20 +258,16 @@ pub fn ImportDialog(on_close: EventHandler<()>, on_import: EventHandler<GhostKey
         _ => None,
     };
 
-    let show_parse_err = parse_err.is_some() && !combined_pem.read().trim().is_empty();
+    let show_parse_err = parse_err.is_some();
+    crate::components::modal_a11y::use_modal_focus_and_escape("import-dialog", on_close);
 
     rsx! {
         div {
             class: "overlay",
             onclick: move |_| on_close.call(()),
-            onkeydown: move |e: KeyboardEvent| {
-                if e.key() == Key::Escape {
-                    e.prevent_default();
-                    on_close.call(());
-                }
-            },
 
             div {
+                id: "import-dialog",
                 class: "dialog",
                 role: "dialog",
                 aria_modal: "true",

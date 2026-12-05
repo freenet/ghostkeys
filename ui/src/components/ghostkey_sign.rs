@@ -13,19 +13,15 @@ pub fn SignDialog(fingerprint: String, on_close: EventHandler<()>) -> Element {
     let fp = fingerprint.clone();
 
     let has_result = signed_output.read().is_some();
+    crate::components::modal_a11y::use_modal_focus_and_escape("sign-dialog", on_close);
 
     rsx! {
         div {
             class: "overlay",
             onclick: move |_| on_close.call(()),
-            onkeydown: move |e: KeyboardEvent| {
-                if e.key() == Key::Escape {
-                    e.prevent_default();
-                    on_close.call(());
-                }
-            },
 
             div {
+                id: "sign-dialog",
                 class: "dialog",
                 role: "dialog",
                 aria_modal: "true",

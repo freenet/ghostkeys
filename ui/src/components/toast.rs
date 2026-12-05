@@ -39,16 +39,39 @@ pub fn show(message: impl Into<String>, kind: ToastKind) {
 #[component]
 pub fn ToastContainer() -> Element {
     let toasts = TOASTS.read();
+    let polite_toasts: Vec<Toast> = toasts
+        .iter()
+        .filter(|t| t.kind != ToastKind::Error)
+        .cloned()
+        .collect();
+    let error_toasts: Vec<Toast> = toasts
+        .iter()
+        .filter(|t| t.kind == ToastKind::Error)
+        .cloned()
+        .collect();
 
-    // Keep the live-region container mounted even when empty so assistive
-    // technology observes newly inserted toasts reliably.
+    // Keep separate polite and assertive sibling live regions permanently mounted
+    // (never nested inside another aria-live ancestor) so screen readers announce
+    // newly inserted toasts without duplicate or conflicting politeness signals.
     rsx! {
-        div {
-            class: "toast-container",
-            aria_live: "polite",
-            aria_atomic: "false",
-            for toast in toasts.iter() {
-                ToastItem { key: "{toast.id}", toast: toast.clone() }
+        div { class: "toast-container",
+            div {
+                class: "toast-region",
+                role: "status",
+                aria_live: "polite",
+                aria_atomic: "false",
+                for toast in polite_toasts {
+                    ToastItem { key: "{toast.id}", toast }
+                }
+            }
+            div {
+                class: "toast-region",
+                role: "alert",
+                aria_live: "assertive",
+                aria_atomic: "false",
+                for toast in error_toasts {
+                    ToastItem { key: "{toast.id}", toast }
+                }
             }
         }
     }
@@ -56,17 +79,16 @@ pub fn ToastContainer() -> Element {
 
 #[component]
 fn ToastItem(toast: Toast) -> Element {
-    let (class, role) = match toast.kind {
-        ToastKind::Success => ("toast toast-success", "status"),
-        ToastKind::Error => ("toast toast-error", "alert"),
-        ToastKind::Info => ("toast toast-info", "status"),
+    let class = match toast.kind {
+        ToastKind::Success => "toast toast-success",
+        ToastKind::Error => "toast toast-error",
+        ToastKind::Info => "toast toast-info",
     };
     let id = toast.id;
 
     rsx! {
         div {
             class: "{class}",
-            role: "{role}",
             span { "{toast.message}" }
             button {
                 r#type: "button",
