@@ -660,17 +660,17 @@ pub async fn send_request(request: GhostkeyRequest) -> Result<GhostkeyResponse, 
         GhostkeyRequest::MarkBackedUp { fingerprint } => {
             Ok(GhostkeyResponse::BackedUpMarked { fingerprint })
         }
-        // The two example identities that are not backed up, so the browser
+        // Every listed identity, as the real delegate does, so the browser
         // suite can drive the Export All -> confirm flow offline.
         GhostkeyRequest::ExportAllGhostKeys => Ok(GhostkeyResponse::ExportAllResult {
-            keys: ["7bNq2Wft", "Hv5sRe8x"]
-                .into_iter()
-                .map(|fp| ghostkey_common::ExportedGhostKey {
-                    fingerprint: fp.into(),
+            keys: dioxus::prelude::ReadableExt::peek(&crate::components::ghostkey_list::GHOSTKEYS)
+                .iter()
+                .map(|k| ghostkey_common::ExportedGhostKey {
+                    fingerprint: k.fingerprint.clone(),
                     certificate_pem: "mock".into(),
                     signing_key_pem: "mock".into(),
-                    label: None,
-                    notary_info: String::new(),
+                    label: k.label.clone(),
+                    notary_info: k.notary_info.clone(),
                 })
                 .collect(),
         }),
