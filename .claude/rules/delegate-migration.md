@@ -16,6 +16,12 @@ Without a migration entry, **users lose all stored ghostkeys**.
   `pointer-freshness` (which compare the built hash) say otherwise
 - `Cargo.toml` (dependency version changes)
 - `Cargo.lock` (transitive dependency changes)
+- `rust-toolchain.toml` -- a different rustc emits different WASM bytes
+- `.cargo/config.toml` -- carries build flags and the target dir
+- `scripts/build-delegate.sh` -- sets the registry path remap that keeps the
+  key machine-independent (ghostkeys#9)
+- `legacy_delegates.toml` -- does not change the WASM, but a PR that drops an
+  entry orphans every user still on that delegate
 
 ## How the safeguards work
 
@@ -23,8 +29,9 @@ The publish pipeline has two automatic checks that make it hard to lose user
 data:
 
 1. **`cargo make check-migration`** runs automatically before
-   `publish-ghostkeys` signs the webapp, and on every PR that touches a path
-   above. It verifies two things:
+   `publish-ghostkeys` signs the webapp, and on every PR (unfiltered since
+   ghostkeys#57: it is a required check, and a path filter left PRs outside
+   it unable to merge). It verifies two things:
 
    - every recorded entry is internally consistent (`delegate_key` really is
      BLAKE3 over the raw bytes of `code_hash`), so a hand-edited entry cannot
