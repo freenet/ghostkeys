@@ -103,21 +103,31 @@ fn App() -> Element {
         document::Stylesheet { href: STYLE }
         div { class: "scene",
             div { class: "scene-grain", aria_hidden: "true" }
-            header { class: "app-header",
-                div { class: "logo-mark", aria_hidden: "true" }
-                h1 { class: "app-title",
-                    span { class: "title-ghost", "Ghost" }
-                    span { class: "title-key", "key" }
+            // `#app-shell` is marked `inert` solely by `modal_a11y` while a
+            // dialog is open. `VaultDialogs` and `ToastContainer` stay sibling
+            // subtrees so dialogs stay interactive and toasts triggered inside
+            // modals (e.g. "Copied to clipboard") remain reachable to screen
+            // readers.
+            div {
+                id: "app-shell",
+                class: "app-shell",
+                header { class: "app-header",
+                    div { class: "logo-mark", aria_hidden: "true" }
+                    h1 { class: "app-title",
+                        span { class: "title-ghost", "Ghost" }
+                        span { class: "title-key", "key" }
+                    }
+                    p { class: "app-subtitle", "Identity Vault" }
+                    ConnectionBadge { status: *status }
                 }
-                p { class: "app-subtitle", "Identity Vault" }
-                ConnectionBadge { status: *status }
+                main { class: "app-main",
+                    components::ghostkey_list::GhostKeyList {}
+                }
+                footer { class: "app-footer",
+                    "Built: {format_build_time_local()}"
+                }
             }
-            main { class: "app-main",
-                components::ghostkey_list::GhostKeyList {}
-            }
-            footer { class: "app-footer",
-                "Built: {format_build_time_local()}"
-            }
+            components::ghostkey_list::VaultDialogs {}
             components::toast::ToastContainer {}
         }
     }
