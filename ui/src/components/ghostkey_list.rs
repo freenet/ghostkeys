@@ -152,20 +152,32 @@ fn focus_element_by_id(id: &str) {
 #[cfg(not(target_arch = "wasm32"))]
 fn focus_element_by_id(_id: &str) {}
 
-/// Focus `target_id` only if keyboard focus is currently on `source_id`, on
-/// `document.body`, or unset (so an async completion never steals focus from a
-/// control the user navigated to in the meantime).
+/// Pure predicate for guarded async focus moves: move focus only if focus is
+/// unset, on `document.body`, or still on one of `allowed_sources`.
+fn should_move_focus(active_id: Option<&str>, is_body: bool, allowed_sources: &[&str]) -> bool {
+    match active_id {
+        None => true,
+        Some(_) if is_body => true,
+        Some(id) => allowed_sources.contains(&id),
+    }
+}
+
+/// Focus `target_id` only if keyboard focus is currently on one of
+/// `allowed_sources`, on `document.body`, or unset (so an async completion
+/// never steals focus from a control the user navigated to in the meantime).
 #[cfg(target_arch = "wasm32")]
-fn focus_if_still_on_or_body(source_id: &str, target_id: &str) {
+fn focus_if_still_on_any_or_body(allowed_sources: &[&str], target_id: &str) {
     let should_move = web_sys::window()
         .and_then(|w| w.document())
         .is_some_and(|doc| match doc.active_element() {
-            None => true,
+            None => should_move_focus(None, false, allowed_sources),
             Some(active) => {
                 let active_node: &web_sys::Node = active.as_ref();
-                doc.body().is_some_and(|b| {
+                let is_body = doc.body().is_some_and(|b| {
                     <web_sys::HtmlElement as AsRef<web_sys::Node>>::as_ref(&b) == active_node
-                }) || active.id() == source_id
+                });
+                let id = active.id();
+                should_move_focus(Some(id.as_str()), is_body, allowed_sources)
             }
         });
     if should_move {
@@ -174,7 +186,7 @@ fn focus_if_still_on_or_body(source_id: &str, target_id: &str) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn focus_if_still_on_or_body(_source_id: &str, _target_id: &str) {}
+fn focus_if_still_on_any_or_body(_allowed_sources: &[&str], _target_id: &str) {}
 
 /// Hand `json` to the browser as a file download. Returns whether the
 /// browser was handed a download -- NOT whether a file reached the disk, which
@@ -632,13 +644,15 @@ pub fn GhostKeyList() -> Element {
                         filename: pending.filename.clone(),
                     }
                     button {
+                        id: "export-all-confirm-btn",
                         r#type: "button",
                         class: "action-btn action-backup",
                         aria_describedby: "export-all-backup-instructions",
-                        onmounted: move |e| {
-                            spawn(async move {
-                                let _ = e.set_focus(true).await;
-                            });
+                        onmounted: move |_| {
+                            focus_if_still_on_any_or_body(
+                                &["export-all-btn"],
+                                "export-all-confirm-btn",
+                            );
                         },
                         onclick: {
                             let fps = pending.fingerprints.clone();
@@ -1003,10 +1017,13 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                                 class: "action-btn action-backup",
                                 aria_label: "I found the file for identity {info.fingerprint}",
                                 aria_describedby: "card-backup-instructions-{info.fingerprint}",
-                                onmounted: move |e| {
-                                    spawn(async move {
-                                        let _ = e.set_focus(true).await;
-                                    });
+                                onmounted: {
+                                    let fp = info.fingerprint.clone();
+                                    move |_| {
+                                        let src = format!("card-backup-btn-{fp}");
+                                        let dst = format!("card-confirm-btn-{fp}");
+                                        focus_if_still_on_any_or_body(&[src.as_str()], &dst);
+                                    }
                                 },
                                 onclick: {
                                     let fp = fp_for_backup.clone();
@@ -1018,8 +1035,10 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                                                 confirmed_announcement.set(Some(format!(
                                                     "Backup confirmed for identity {fp}."
                                                 )));
-                                                focus_if_still_on_or_body(
-                                                    &format!("card-confirm-btn-{fp}"),
+                                                let confirm_id = format!("card-confirm-btn-{fp}");
+                                                let again_id = format!("card-again-btn-{fp}");
+                                                focus_if_still_on_any_or_body(
+                                                    &[confirm_id.as_str(), again_id.as_str()],
                                                     &format!("sign-btn-{fp}"),
                                                 );
                                             }
@@ -1029,6 +1048,7 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                                 "I found the file"
                             }
                             button {
+                                id: "card-again-btn-{info.fingerprint}",
                                 r#type: "button",
                                 class: "action-btn",
                                 aria_label: "Download again for identity {info.fingerprint}",
@@ -1046,6 +1066,7 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                                 "Only this vault holds this key. Save a copy so a lost node does not lose the identity."
                             }
                             button {
+                                id: "card-backup-btn-{info.fingerprint}",
                                 r#type: "button",
                                 class: "action-btn action-backup",
                                 aria_label: "Back up identity {info.fingerprint}",
@@ -1089,8 +1110,8 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                                         announce_vault_status(format!(
                                             "Identity {fp} set as default."
                                         ));
-                                        focus_if_still_on_or_body(
-                                            &format!("set-default-btn-{fp}"),
+                                        focus_if_still_on_any_or_body(
+                                            &[&format!("set-default-btn-{fp}")],
                                             &format!("sign-btn-{fp}"),
                                         );
                                     });
@@ -1243,5 +1264,26 @@ mod tests {
         assert!(text.starts_with(BACKUP_INSTRUCTION_PREFIX));
         assert!(text.contains("this identity as ghostkey-7bNq2Wft.json"));
         assert!(text.ends_with(BACKUP_INSTRUCTION_SUFFIX));
+    }
+
+    #[test]
+    fn focus_guard_only_moves_from_allowed_source_or_body() {
+        assert!(should_move_focus(None, false, &["card-confirm-btn-a"]));
+        assert!(should_move_focus(Some(""), true, &["card-confirm-btn-a"]));
+        assert!(should_move_focus(
+            Some("card-confirm-btn-a"),
+            false,
+            &["card-confirm-btn-a", "card-again-btn-a"]
+        ));
+        assert!(should_move_focus(
+            Some("card-again-btn-a"),
+            false,
+            &["card-confirm-btn-a", "card-again-btn-a"]
+        ));
+        assert!(!should_move_focus(
+            Some("other-card-input"),
+            false,
+            &["card-confirm-btn-a", "card-again-btn-a"]
+        ));
     }
 }

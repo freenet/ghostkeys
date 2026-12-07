@@ -207,6 +207,53 @@ pub fn ToastContainer() -> Element {
     }
 }
 
+/// When a user manually dismisses a focused toast, move focus synchronously
+/// before removal to an adjacent toast close button or a predictable fallback
+/// so keyboard focus never drops to `document.body`.
+#[cfg(target_arch = "wasm32")]
+fn restore_focus_on_toast_dismiss(dismissed_id: u64, remaining_ids: &[u64]) {
+    use wasm_bindgen::JsCast;
+
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let close_id = format!("toast-close-{dismissed_id}");
+    let focused_this_toast = doc
+        .active_element()
+        .is_some_and(|active| active.id() == close_id);
+    if !focused_this_toast {
+        return;
+    }
+
+    for next_id in remaining_ids {
+        if let Some(el) = doc
+            .get_element_by_id(&format!("toast-close-{next_id}"))
+            .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+        {
+            let _ = el.focus();
+            return;
+        }
+    }
+
+    // No remaining toasts: focus an open dialog's close button if one exists,
+    // otherwise return focus to `#import-vault-btn`.
+    if let Ok(Some(dlg_close)) = doc.query_selector(".dialog .close-btn") {
+        if let Ok(el) = dlg_close.dyn_into::<web_sys::HtmlElement>() {
+            let _ = el.focus();
+            return;
+        }
+    }
+    if let Some(el) = doc
+        .get_element_by_id("import-vault-btn")
+        .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+    {
+        let _ = el.focus();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn restore_focus_on_toast_dismiss(_dismissed_id: u64, _remaining_ids: &[u64]) {}
+
 #[component]
 fn ToastItem(toast: Toast) -> Element {
     let class = match toast.kind {
@@ -225,11 +272,19 @@ fn ToastItem(toast: Toast) -> Element {
             onfocusout: move |_| set_toast_focused(id, false),
             span { "{toast.message}" }
             button {
+                id: "toast-close-{id}",
                 r#type: "button",
                 class: "toast-close",
                 title: "Dismiss notification",
                 aria_label: "Dismiss notification",
                 onclick: move |_| {
+                    let remaining: Vec<u64> = TOASTS
+                        .peek()
+                        .iter()
+                        .filter(|t| t.id != id)
+                        .map(|t| t.id)
+                        .collect();
+                    restore_focus_on_toast_dismiss(id, &remaining);
                     clear_toast_pause_state(id);
                     TOASTS.write().retain(|t| t.id != id);
                 },
@@ -259,5 +314,31 @@ mod tests {
         assert_eq!(elapsed, AUTO_DISMISS_TICK_MS);
         elapsed = advance_auto_dismiss(elapsed, false, AUTO_DISMISS_TICK_MS);
         assert_eq!(elapsed, AUTO_DISMISS_TICK_MS * 2);
+    }
+
+    #[test]
+    fn pause_sets_isolate_ids_and_handle_overlapping_hover_and_focus() {
+        let a = 101;
+        let b = 102;
+        clear_toast_pause_state(a);
+        clear_toast_pause_state(b);
+        assert!(!is_toast_paused(a));
+        assert!(!is_toast_paused(b));
+
+        set_toast_hovered(a, true);
+        assert!(is_toast_paused(a));
+        assert!(!is_toast_paused(b));
+
+        set_toast_focused(a, true);
+        set_toast_hovered(a, false);
+        assert!(is_toast_paused(a));
+
+        set_toast_focused(a, false);
+        assert!(!is_toast_paused(a));
+
+        set_toast_hovered(a, true);
+        set_toast_focused(a, true);
+        clear_toast_pause_state(a);
+        assert!(!is_toast_paused(a));
     }
 }

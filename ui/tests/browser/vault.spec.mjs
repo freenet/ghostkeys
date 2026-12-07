@@ -160,7 +160,7 @@ const firstCard = await page.locator('.identity-card').first().boundingBox();
 check('banner sits above the identities', !!bannerBox && !!firstCard && bannerBox.y < firstCard.y);
 // Dismissable: a user who wants to stay must not be nagged to leave.
 await returnBanner.locator('button', { hasText: 'Stay here' }).click();
-await page.waitForTimeout(300);
+await returnBanner.waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
 check('"Stay here" dismisses the banner and moves focus to Export All',
   (await page.locator('.return-banner').count()) === 0
   && (await page.locator('#export-all-btn').evaluate((el) => document.activeElement === el)));
@@ -299,7 +299,7 @@ check('the other card still offers its own Back up',
 
 // Confirming is what clears it -- and only for the key confirmed.
 await confirmBtn.click();
-await page.waitForTimeout(600);
+await unbackedCard.locator('.backup-nag').waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
 check('confirming clears that key\'s reminder',
   (await unbackedCard.locator('.backup-nag').count()) === 0);
 check('confirming card backup restores focus to Sign button and announces confirmation',
@@ -394,6 +394,11 @@ check('Dismiss hides the bar, clears export live region, and restores focus to E
 check('Dismiss leaves both reminders in place', (await page.locator('.backup-nag').count()) === 2);
 
 const allSecond = await exportAll(exportAllBtn);
+await page.waitForFunction(
+  () => document.activeElement?.id === 'export-all-confirm-btn',
+  null,
+  { timeout: 5000 },
+).catch(() => {});
 const allAgainBtn = allBar.locator('button', { hasText: 'Download again' });
 await allAgainBtn.focus();
 const allAgain = await exportAll(allAgainBtn);
@@ -499,9 +504,14 @@ await page.waitForFunction(
 check('clicking No cancels inline delete confirmation and restores focus to Remove button',
   (await confirmPrompt.count()) === 0
   && (await card3x.locator('button.action-delete').evaluate((el) => document.activeElement === el)));
-// Cancel via Escape from No, and Escape from Yes.
+// Cancel via Escape from No, and Escape from Yes (waiting for No's async onmounted focus to settle first).
 await card3x.locator('button.action-delete').click();
 await confirmPrompt.waitFor({ timeout: 5000 }).catch(() => {});
+await page.waitForFunction(
+  () => document.activeElement?.getAttribute?.('aria-label') === 'No, keep identity 3xKm9Rvp',
+  null,
+  { timeout: 5000 },
+).catch(() => {});
 await page.keyboard.press('Escape');
 await confirmPrompt.waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
 await page.waitForFunction(
@@ -514,7 +524,17 @@ check('Escape on No cancels inline delete confirmation and restores focus to Rem
   && (await card3x.locator('button.action-delete').evaluate((el) => document.activeElement === el)));
 await card3x.locator('button.action-delete').click();
 await confirmPrompt.waitFor({ timeout: 5000 }).catch(() => {});
+await page.waitForFunction(
+  () => document.activeElement?.getAttribute?.('aria-label') === 'No, keep identity 3xKm9Rvp',
+  null,
+  { timeout: 5000 },
+).catch(() => {});
 await confirmYesBtn.focus();
+await page.waitForFunction(
+  () => document.activeElement?.getAttribute?.('aria-label') === 'Yes, delete identity 3xKm9Rvp',
+  null,
+  { timeout: 5000 },
+).catch(() => {});
 await page.keyboard.press('Escape');
 await confirmPrompt.waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
 await page.waitForFunction(
@@ -569,11 +589,12 @@ check('ImportDialog exposes role="dialog", aria-modal="true", and valid aria-lab
   && (await importDialog.getAttribute('aria-modal')) === 'true'
   && importTitleText.length > 0,
   importTitleText);
-check('background app-shell is marked inert while ImportDialog is open',
+check('background app-shell is marked inert while ImportDialog is open and ToastContainer stays outside #app-shell',
   await page.evaluate(() => {
     const shell = document.getElementById('app-shell');
     const dlg = document.getElementById('import-dialog');
-    return !!shell && shell.inert === true && !!dlg && !shell.contains(dlg);
+    const toasts = document.querySelector('.toast-container');
+    return !!shell && shell.inert === true && !!dlg && !shell.contains(dlg) && !!toasts && !shell.contains(toasts);
   }));
 check('ImportDialog close button has accessible name and hidden glyph',
   (await importDialog.locator('button.close-btn').getAttribute('aria-label')) === 'Close import dialog'
@@ -670,7 +691,17 @@ const signWrappedToLast = await page.evaluate(() => {
   return !!lastBtn && document.activeElement === lastBtn;
 });
 check('Shift+Tab wraps from first to last focusable inside SignDialog', signWrappedToLast);
-// Blur explicitly to document.body to prove window-level Escape works even outside .overlay.
+// Blur explicitly to document.body to prove Tab recovers focus into SignDialog and window-level Escape still closes it.
+await page.evaluate(() => {
+  if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+});
+const blurredToBody = await page.evaluate(() => document.activeElement === document.body);
+await page.keyboard.press('Tab');
+const tabRecoveredIntoDialog = await page.evaluate(() => {
+  const dlg = document.getElementById('sign-dialog');
+  return !!dlg && dlg.contains(document.activeElement);
+});
+check('Tab from document.body recovers focus back inside SignDialog', blurredToBody && tabRecoveredIntoDialog);
 await page.evaluate(() => {
   if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
 });
@@ -739,12 +770,14 @@ const liveToast = politeRegion.locator('.toast.toast-success');
 await liveToast.waitFor({ timeout: 5000 });
 const toastCloseBtn = liveToast.locator('button.toast-close');
 const toastCloseBox = await toastCloseBtn.boundingBox();
-check('live toast renders in polite region with named 24x24px close button and hidden glyph',
+const successToastCloseContrast = (await measureContrast(page, '.toast-success .toast-close'))?.ratio;
+check('live toast renders in polite region with named 24x24px close button, hidden glyph, and AA contrast',
   (await liveToast.getAttribute('role')) === null
   && (await toastCloseBtn.getAttribute('aria-label')) === 'Dismiss notification'
   && (await toastCloseBtn.locator('span[aria-hidden="true"]').count()) === 1
-  && !!toastCloseBox && toastCloseBox.width >= 24 && toastCloseBox.height >= 24,
-  toastCloseBox ? `${Math.round(toastCloseBox.width)}x${Math.round(toastCloseBox.height)}` : 'no box');
+  && !!toastCloseBox && toastCloseBox.width >= 24 && toastCloseBox.height >= 24
+  && typeof successToastCloseContrast === 'number' && successToastCloseContrast >= 4.5,
+  toastCloseBox ? `${Math.round(toastCloseBox.width)}x${Math.round(toastCloseBox.height)}, contrast ${successToastCloseContrast}` : 'no box');
 // Focus the toast close button and wait past the 5s auto-dismiss window to verify WCAG 2.2.1 pause-on-focus.
 await toastCloseBtn.focus();
 await page.waitForTimeout(5400);
@@ -756,7 +789,7 @@ await page.evaluate(() => {
 await liveToast.waitFor({ state: 'detached', timeout: 8500 }).catch(() => {});
 check('polite toast auto-dismisses after focus leaves', (await liveToast.count()) === 0);
 
-// Trigger a second polite toast (also verifying timer restarts after drain) and verify hover-pause + manual close.
+// Trigger a second polite toast (verifying timer restarts after drain) and verify BOTH hover-pause and resume-after-mouseleave.
 await importTrigger.click();
 await importDialog.waitFor({ timeout: 5000 });
 await importDialog.locator('textarea#import-pem-input').fill(
@@ -769,9 +802,25 @@ await liveToast.hover();
 await page.waitForTimeout(5400);
 check('polite toast pauses auto-dismiss while hovered', (await liveToast.count()) === 1);
 await page.mouse.move(10, 10);
-await liveToast.locator('button.toast-close').click();
+await liveToast.waitFor({ state: 'detached', timeout: 8500 }).catch(() => {});
+check('polite toast restarts timer and auto-dismisses after mouse leaves', (await liveToast.count()) === 0);
+
+// Trigger a third polite toast and verify immediate manual dismissal restores focus off document.body.
+await importTrigger.click();
+await importDialog.waitFor({ timeout: 5000 });
+await importDialog.locator('textarea#import-pem-input').fill(
+  '-----BEGIN GHOSTKEY_CERTIFICATE_V1-----\nAAAA\n-----END GHOSTKEY_CERTIFICATE_V1-----\n'
+  + '-----BEGIN ED25519_SIGNING_KEY_V1-----\nBBBB\n-----END ED25519_SIGNING_KEY_V1-----',
+);
+await importDialog.locator('.dialog-footer button.btn-glow').click();
+await liveToast.waitFor({ timeout: 5000 });
+const thirdToastClose = liveToast.locator('button.toast-close');
+await thirdToastClose.focus();
+await thirdToastClose.click();
 await liveToast.waitFor({ state: 'detached', timeout: 1500 });
-check('clicking toast close immediately dismisses the toast', (await liveToast.count()) === 0);
+check('clicking toast close immediately dismisses the toast and keeps focus off document.body',
+  (await liveToast.count()) === 0
+  && (await importTrigger.evaluate((el) => document.activeElement === el)));
 
 // --- Deleting identities tests previous-neighbor, next-neighbor, and empty-vault focus + external link cue ---
 async function deleteCardAndWait(cardLoc) {
@@ -820,9 +869,27 @@ const errToastCloseContrast = (await measureContrast(errPage, '.toast-error .toa
 check('error toast close button meets WCAG AA >= 4.5:1 contrast on opaque toast background',
   typeof errToastCloseContrast === 'number' && errToastCloseContrast >= 4.5, String(errToastCloseContrast));
 // Trigger a polite toast alongside the error toast so the timer loop actively runs and filters out the error toast.
+// Also verify Tab/Shift+Tab stays trapped inside #import-dialog even while a non-inert .toast-close button exists outside #app-shell.
 await errPage.locator('#import-vault-btn').click();
 const errImportDlg = errPage.locator('#import-dialog');
 await errImportDlg.waitFor({ timeout: 5000 });
+let escapedToExternalToast = false;
+for (let i = 0; i < 6; i++) {
+  await errPage.keyboard.press('Tab');
+  const inside = await errPage.evaluate(() => {
+    const dlg = document.getElementById('import-dialog');
+    return !!dlg && dlg.contains(document.activeElement);
+  });
+  if (!inside) { escapedToExternalToast = true; break; }
+}
+await errImportDlg.locator('button.close-btn').focus();
+await errPage.keyboard.press('Shift+Tab');
+const shiftTabStayedInside = await errPage.evaluate(() => {
+  const dlg = document.getElementById('import-dialog');
+  return !!dlg && dlg.contains(document.activeElement);
+});
+check('JS Tab/Shift+Tab trap contains focus inside ImportDialog even when external non-inert toast-close exists',
+  !escapedToExternalToast && shiftTabStayedInside);
 await errImportDlg.locator('textarea#import-pem-input').fill(
   '-----BEGIN GHOSTKEY_CERTIFICATE_V1-----\nAAAA\n-----END GHOSTKEY_CERTIFICATE_V1-----\n'
   + '-----BEGIN ED25519_SIGNING_KEY_V1-----\nBBBB\n-----END ED25519_SIGNING_KEY_V1-----',

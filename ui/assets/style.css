@@ -675,8 +675,6 @@ body {
     padding: 0;
     line-height: 1;
 }
-.toast-close:hover,
-.toast-close:focus-visible { opacity: 1; }
 
 @keyframes toast-in {
     from { opacity: 0; transform: translateX(20px); }
