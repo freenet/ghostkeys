@@ -98,26 +98,33 @@ fn App() -> Element {
     });
 
     let status = api::state::CONNECTION_STATUS.read();
+    let modal_open = components::ghostkey_list::is_modal_open();
 
     rsx! {
         document::Stylesheet { href: STYLE }
         div { class: "scene",
             div { class: "scene-grain", aria_hidden: "true" }
-            header { class: "app-header",
-                div { class: "logo-mark", aria_hidden: "true" }
-                h1 { class: "app-title",
-                    span { class: "title-ghost", "Ghost" }
-                    span { class: "title-key", "key" }
+            div {
+                id: "app-shell",
+                class: "app-shell",
+                inert: modal_open.then_some(""),
+                header { class: "app-header",
+                    div { class: "logo-mark", aria_hidden: "true" }
+                    h1 { class: "app-title",
+                        span { class: "title-ghost", "Ghost" }
+                        span { class: "title-key", "key" }
+                    }
+                    p { class: "app-subtitle", "Identity Vault" }
+                    ConnectionBadge { status: *status }
                 }
-                p { class: "app-subtitle", "Identity Vault" }
-                ConnectionBadge { status: *status }
+                main { class: "app-main",
+                    components::ghostkey_list::GhostKeyList {}
+                }
+                footer { class: "app-footer",
+                    "Built: {format_build_time_local()}"
+                }
             }
-            main { class: "app-main",
-                components::ghostkey_list::GhostKeyList {}
-            }
-            footer { class: "app-footer",
-                "Built: {format_build_time_local()}"
-            }
+            components::ghostkey_list::VaultDialogs {}
             components::toast::ToastContainer {}
         }
     }

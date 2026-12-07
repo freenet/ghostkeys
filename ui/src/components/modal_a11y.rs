@@ -1,9 +1,29 @@
 use dioxus::prelude::*;
 
-/// Traps Tab/Shift+Tab inside the modal identified by `dialog_id`, closes the
-/// modal on window-level Escape (even if focus moved to `document.body`, e.g.
-/// when a submit button becomes disabled), and restores focus to the element
-/// that was active before the dialog opened when the dialog unmounts.
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static OPEN_MODALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(target_arch = "wasm32")]
+fn set_app_shell_inert(inert: bool) {
+    if let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("app-shell"))
+    {
+        if inert {
+            let _ = el.set_attribute("inert", "");
+        } else {
+            let _ = el.remove_attribute("inert");
+        }
+    }
+}
+
+/// Traps Tab/Shift+Tab inside the modal identified by `dialog_id`, marks the
+/// background `#app-shell` inert while open, closes the modal on window-level
+/// Escape (even if focus moved to `document.body`, e.g. when a submit button
+/// becomes disabled), and restores focus to the element that was active before
+/// the dialog opened when the dialog unmounts.
 pub fn use_modal_focus_and_escape(dialog_id: &'static str, on_close: EventHandler<()>) {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -20,12 +40,21 @@ pub fn use_modal_focus_and_escape(dialog_id: &'static str, on_close: EventHandle
         type KeydownClosure = Closure<dyn FnMut(web_sys::KeyboardEvent)>;
         type KeydownListenerSlot = Rc<RefCell<Option<KeydownClosure>>>;
 
-        // Capture the triggering element before the dialog's `onmounted` moves focus.
+        // Capture the triggering element before the dialog's `onmounted` moves focus,
+        // and mark `#app-shell` inert immediately.
         let opener: Option<web_sys::HtmlElement> = use_hook(|| {
-            web_sys::window()
+            let active = web_sys::window()
                 .and_then(|w| w.document())
                 .and_then(|d| d.active_element())
-                .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+                .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok());
+            OPEN_MODALS.with(|count| {
+                let next = count.get() + 1;
+                count.set(next);
+                if next == 1 {
+                    set_app_shell_inert(true);
+                }
+            });
+            active
         });
 
         let listener_slot: KeydownListenerSlot = use_hook(|| {
@@ -121,8 +150,20 @@ pub fn use_modal_focus_and_escape(dialog_id: &'static str, on_close: EventHandle
                     );
                 }
             }
+            // Clear `inert` synchronously before restoring focus so the opener
+            // inside `#app-shell` is focusable immediately even if Dioxus has
+            // not patched the parent attribute yet.
+            OPEN_MODALS.with(|count| {
+                let next = count.get().saturating_sub(1);
+                count.set(next);
+                if next == 0 {
+                    set_app_shell_inert(false);
+                }
+            });
             if let Some(el) = opener {
-                let _ = el.focus();
+                if el.is_connected() {
+                    let _ = el.focus();
+                }
             }
         });
     }

@@ -35,8 +35,8 @@
     --glow-mid: rgba(126, 180, 255, 0.15);
     --text: #c8d6e8;
     --text-bright: #e8f0fa;
-    --text-dim: #607088;
-    --text-ghost: #3a4a60;
+    --text-dim: #94a6be;
+    --text-ghost: #879ab4;
     --accent-warm: #e8a060;
     --accent-green: #60d8a0;
     --danger: #e86060;
@@ -199,6 +199,7 @@ body {
 
 /* Identity card stack */
 .identity-stack {
+    list-style: none;
     display: flex;
     flex-direction: column;
     gap: 0.75rem;
@@ -606,7 +607,6 @@ body {
     left: 0.75rem;
     font-size: 0.625rem;
     color: var(--text-ghost);
-    opacity: 0.5;
     letter-spacing: 0.02em;
 }
 
@@ -663,7 +663,7 @@ body {
     background: none;
     border: none;
     color: inherit;
-    opacity: 0.6;
+    opacity: 0.92;
     cursor: pointer;
     font-size: 1rem;
     min-width: 24px;
@@ -921,6 +921,19 @@ body {
     .app-main { padding: 0 1rem 3rem; }
     .card-inner { padding: 0.875rem 1rem; }
     .dialog { max-width: 100%; margin: 0.5rem; }
+}
+
+/* Visually hidden text for screen readers */
+.sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
 }
 
 /* Keyboard focus indicators */

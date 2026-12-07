@@ -125,6 +125,29 @@ fn identities_phrase(n: usize) -> String {
     }
 }
 
+/// Plain-text backup confirmation instructions shared by `WhereIsTheFile` and
+/// the polite live regions so screen-reader announcements never drift from the
+/// visible copy.
+fn backup_instruction_text(what: &str, filename: &str) -> String {
+    format!(
+        "Your browser was asked to save {what} as {filename}. Unless it asked you where to save it, look in your Downloads folder or your browser's downloads list (Ctrl+J on Windows). Find the file, then confirm here."
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+fn focus_element_by_id(id: &str) {
+    if let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(id))
+        .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+    {
+        let _ = el.focus();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn focus_element_by_id(_id: &str) {}
+
 /// Hand `json` to the browser as a file download. Returns whether the
 /// browser was handed a download -- NOT whether a file reached the disk, which
 /// a page cannot observe (a "where to save" dialog can still be cancelled).
@@ -424,6 +447,39 @@ pub fn offer_return_to(contract_id: String, path: Option<String>) {
 static SHOW_IMPORT: GlobalSignal<bool> = GlobalSignal::new(|| false);
 static SIGN_FINGERPRINT: GlobalSignal<Option<String>> = GlobalSignal::new(|| None);
 static DEFAULT_KEY: GlobalSignal<Option<String>> = GlobalSignal::new(|| None);
+static VAULT_ANNOUNCEMENT: GlobalSignal<String> = GlobalSignal::new(String::new);
+
+/// Whether any modal dialog (`ImportDialog` or `SignDialog`) is currently open.
+pub fn is_modal_open() -> bool {
+    *SHOW_IMPORT.read() || SIGN_FINGERPRINT.read().is_some()
+}
+
+/// Modal dialogs rendered as siblings of `#app-shell` so marking `#app-shell`
+/// `inert` while a dialog is open never disables the dialog itself.
+#[component]
+pub fn VaultDialogs() -> Element {
+    let show_import = SHOW_IMPORT.read();
+    let sign_fp = SIGN_FINGERPRINT.read();
+
+    rsx! {
+        if *show_import {
+            ImportDialog {
+                on_close: move || *SHOW_IMPORT.write() = false,
+                on_import: move |info: GhostKeyInfo| {
+                    add_ghostkey(info);
+                    *SHOW_IMPORT.write() = false;
+                },
+            }
+        }
+
+        if let Some(fp) = sign_fp.as_ref() {
+            SignDialog {
+                fingerprint: fp.clone(),
+                on_close: move || *SIGN_FINGERPRINT.write() = None,
+            }
+        }
+    }
+}
 
 /// Identities whose certificate is present but whose signing key is gone.
 ///
@@ -458,14 +514,28 @@ pub fn load_default_key() {
 #[component]
 pub fn GhostKeyList() -> Element {
     let keys = GHOSTKEYS.read();
-    let show_import = SHOW_IMPORT.read();
-    let sign_fp = SIGN_FINGERPRINT.read();
     let unusable = *UNUSABLE_COUNT.read();
     let confirm_all = CONFIRM_EXPORT_ALL.read();
     let return_to = RETURN_TO.read();
+    let vault_live_text = if let Some(pending) = confirm_all.as_ref() {
+        backup_instruction_text(
+            &identities_phrase(pending.fingerprints.len()),
+            &pending.filename,
+        )
+    } else {
+        VAULT_ANNOUNCEMENT.read().clone()
+    };
 
     rsx! {
         section { class: "vault-section",
+            div {
+                class: "sr-only backup-live-region",
+                role: "status",
+                aria_live: "polite",
+                aria_atomic: "true",
+                "{vault_live_text}"
+            }
+
             div { class: "section-header",
                 div { class: "section-title-group",
                     h2 { class: "section-title", "Identities" }
@@ -473,34 +543,20 @@ pub fn GhostKeyList() -> Element {
                 }
                 div { class: "header-actions",
                     button {
+                        id: "export-all-btn",
+                        r#type: "button",
                         class: "action-btn",
                         onclick: move |_| export_all(false),
                         "Export All"
                     }
                     button {
+                        id: "import-vault-btn",
                         r#type: "button",
                         class: "btn-glow",
                         onclick: move |_| *SHOW_IMPORT.write() = true,
                         span { class: "btn-icon", aria_hidden: "true", "+" }
                         span { "Import" }
                     }
-                }
-            }
-
-            if *show_import {
-                ImportDialog {
-                    on_close: move || *SHOW_IMPORT.write() = false,
-                    on_import: move |info: GhostKeyInfo| {
-                        add_ghostkey(info);
-                        *SHOW_IMPORT.write() = false;
-                    },
-                }
-            }
-
-            if let Some(fp) = sign_fp.as_ref() {
-                SignDialog {
-                    fingerprint: fp.clone(),
-                    on_close: move || *SIGN_FINGERPRINT.write() = None,
                 }
             }
 
@@ -536,31 +592,50 @@ pub fn GhostKeyList() -> Element {
             }
 
             if let Some(pending) = confirm_all.as_ref() {
-                div { class: "backup-nag",
+                div {
+                    class: "backup-nag",
+                    role: "region",
+                    aria_label: "Export all backup confirmation",
                     WhereIsTheFile {
                         what: identities_phrase(pending.fingerprints.len()),
                         filename: pending.filename.clone(),
                     }
                     button {
+                        r#type: "button",
                         class: "action-btn action-backup",
+                        onmounted: move |e| {
+                            spawn(async move {
+                                let _ = e.set_focus(true).await;
+                            });
+                        },
                         onclick: {
                             let fps = pending.fingerprints.clone();
+                            let phrase = identities_phrase(pending.fingerprints.len());
                             move |_| {
                                 let fps = fps.clone();
                                 resolve_export_all();
+                                *VAULT_ANNOUNCEMENT.write() =
+                                    format!("Backup confirmed for {phrase}.");
+                                focus_element_by_id("export-all-btn");
                                 spawn(async move { mark_backed_up(fps).await });
                             }
                         },
                         "I found the file"
                     }
                     button {
+                        r#type: "button",
                         class: "action-btn",
                         onclick: move |_| export_all(true),
                         "Download again"
                     }
                     button {
+                        r#type: "button",
                         class: "action-btn",
-                        onclick: move |_| resolve_export_all(),
+                        onclick: move |_| {
+                            resolve_export_all();
+                            *VAULT_ANNOUNCEMENT.write() = String::new();
+                            focus_element_by_id("export-all-btn");
+                        },
                         "Dismiss"
                     }
                 }
@@ -593,14 +668,15 @@ pub fn GhostKeyList() -> Element {
                             class: "link-text",
                             href: PURCHASE_URL,
                             target: "_blank",
-                            rel: "noopener",
+                            rel: "noopener noreferrer",
                             "Get one at freenet.org"
+                            span { class: "sr-only", " (opens in a new tab)" }
                         }
                         ", then import it here."
                     }
                 }
             } else {
-                div { class: "identity-stack",
+                ul { class: "identity-stack", aria_label: "Identities",
                     for (i, gk) in keys.iter().enumerate() {
                         GhostKeyCard { key: "{gk.fingerprint}", info: gk.clone(), index: i }
                     }
@@ -743,6 +819,8 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
     let delay = format!("{}ms", index * 80);
     let mut label_input = use_signal(|| info.label.clone().unwrap_or_default());
     let mut confirming_delete = use_signal(|| false);
+    let mut restore_remove_focus = use_signal(|| false);
+    let mut confirmed_announcement = use_signal(|| None::<String>);
     // Which fingerprint the browser has taken a backup file for.
     //
     // Holds the fingerprint rather than a bool because Dioxus reuses component
@@ -758,15 +836,33 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
         .as_ref()
         .filter(|(fp, _)| *fp == info.fingerprint)
         .map(|(_, name)| name.clone());
+    let card_live_text = if let Some(msg) = confirmed_announcement.read().as_ref() {
+        msg.clone()
+    } else if let Some(ref filename) = downloaded_as {
+        backup_instruction_text("this identity", filename)
+    } else {
+        String::new()
+    };
 
     rsx! {
-        div {
+        li {
             class: "identity-card {tier_class}",
             style: "animation-delay: {delay}",
 
             div { class: "card-glow", aria_hidden: "true" }
 
-            div { class: "card-inner",
+            article {
+                class: "card-inner",
+                aria_label: "Identity {info.fingerprint}",
+
+                div {
+                    class: "sr-only card-backup-live-region",
+                    role: "status",
+                    aria_live: "polite",
+                    aria_atomic: "true",
+                    "{card_live_text}"
+                }
+
                 div { class: "card-top-row",
                     div { class: "fingerprint-group",
                         span { class: "fp-label", "ID" }
@@ -852,21 +948,46 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                                 filename,
                             }
                             button {
+                                r#type: "button",
                                 class: "action-btn action-backup",
+                                aria_label: "I found the file for identity {info.fingerprint}",
+                                onmounted: move |e| {
+                                    spawn(async move {
+                                        let _ = e.set_focus(true).await;
+                                    });
+                                },
                                 onclick: {
                                     let fp = fp_for_backup.clone();
                                     move |_| {
                                         let fp = fp.clone();
-                                        spawn(async move { mark_backed_up(vec![fp]).await });
+                                        spawn(async move {
+                                            mark_backed_up(vec![fp.clone()]).await;
+                                            let is_now_backed_up = GHOSTKEYS
+                                                .read()
+                                                .iter()
+                                                .find(|k| k.fingerprint == fp)
+                                                .is_some_and(|k| k.backed_up);
+                                            if is_now_backed_up {
+                                                confirmed_announcement.set(Some(format!(
+                                                    "Backup confirmed for identity {fp}."
+                                                )));
+                                                focus_element_by_id(&format!("sign-btn-{fp}"));
+                                            }
+                                        });
                                     }
                                 },
                                 "I found the file"
                             }
                             button {
+                                r#type: "button",
                                 class: "action-btn",
+                                aria_label: "Download again for identity {info.fingerprint}",
                                 onclick: {
                                     let fp = fp_for_backup.clone();
-                                    move |_| export_one(fp.clone(), downloaded)
+                                    move |_| {
+                                        confirmed_announcement.set(None);
+                                        export_one(fp.clone(), downloaded);
+                                    }
                                 },
                                 "Download again"
                             }
@@ -875,10 +996,15 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                                 "Only this vault holds this key. Save a copy so a lost node does not lose the identity."
                             }
                             button {
+                                r#type: "button",
                                 class: "action-btn action-backup",
+                                aria_label: "Back up identity {info.fingerprint}",
                                 onclick: {
                                     let fp = fp_for_backup.clone();
-                                    move |_| export_one(fp.clone(), downloaded)
+                                    move |_| {
+                                        confirmed_announcement.set(None);
+                                        export_one(fp.clone(), downloaded);
+                                    }
                                 },
                                 "Back up"
                             }
@@ -888,6 +1014,7 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
 
                 div { class: "card-actions-row",
                     button {
+                        id: "sign-btn-{info.fingerprint}",
                         r#type: "button",
                         class: "action-btn action-sign",
                         aria_label: "Sign with identity {info.fingerprint}",
@@ -920,9 +1047,32 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                             r#type: "button",
                             class: "action-btn action-confirm-yes",
                             aria_label: "Yes, delete identity {info.fingerprint}",
+                            onkeydown: move |e: KeyboardEvent| {
+                                if e.key() == Key::Escape {
+                                    e.prevent_default();
+                                    restore_remove_focus.set(true);
+                                    confirming_delete.set(false);
+                                }
+                            },
                             onclick: move |_| {
                                 let fp = fp_for_delete.clone();
+                                let next_focus_id = {
+                                    let keys = GHOSTKEYS.read();
+                                    let pos = keys.iter().position(|k| k.fingerprint == fp);
+                                    let neighbor = pos.and_then(|idx| {
+                                        keys.get(idx + 1).or_else(|| {
+                                            idx.checked_sub(1).and_then(|p| keys.get(p))
+                                        })
+                                    });
+                                    match neighbor {
+                                        Some(k) => format!("sign-btn-{}", k.fingerprint),
+                                        None => "import-vault-btn".to_string(),
+                                    }
+                                };
+                                *VAULT_ANNOUNCEMENT.write() =
+                                    format!("Identity {fp} removed.");
                                 GHOSTKEYS.write().retain(|k| k.fingerprint != fp);
+                                focus_element_by_id(&next_focus_id);
                                 spawn(async move {
                                     let _ = crate::api::delegate::send_request(
                                         GhostkeyRequest::DeleteGhostKey { fingerprint: fp },
@@ -935,7 +1085,22 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                             r#type: "button",
                             class: "action-btn",
                             aria_label: "No, keep identity {info.fingerprint}",
-                            onclick: move |_| confirming_delete.set(false),
+                            onmounted: move |e| {
+                                spawn(async move {
+                                    let _ = e.set_focus(true).await;
+                                });
+                            },
+                            onkeydown: move |e: KeyboardEvent| {
+                                if e.key() == Key::Escape {
+                                    e.prevent_default();
+                                    restore_remove_focus.set(true);
+                                    confirming_delete.set(false);
+                                }
+                            },
+                            onclick: move |_| {
+                                restore_remove_focus.set(true);
+                                confirming_delete.set(false);
+                            },
                             "No"
                         }
                     } else {
@@ -943,6 +1108,14 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                             r#type: "button",
                             class: "action-btn action-delete",
                             aria_label: "Remove identity {info.fingerprint}",
+                            onmounted: move |e| {
+                                if *restore_remove_focus.peek() {
+                                    restore_remove_focus.set(false);
+                                    spawn(async move {
+                                        let _ = e.set_focus(true).await;
+                                    });
+                                }
+                            },
                             onclick: move |_| confirming_delete.set(true),
                             "Remove"
                         }
