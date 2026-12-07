@@ -372,6 +372,7 @@ body {
 }
 .label-input::placeholder {
     color: var(--text-ghost);
+    opacity: 1;
     font-style: italic;
 }
 .label-input:hover {
@@ -545,7 +546,7 @@ body {
 .status-badge.connecting {
     color: var(--glow);
     background: var(--glow-dim);
-    animation: pulse-glow 1.5s ease-in-out infinite alternate;
+    animation: pulse-badge 1.5s ease-in-out infinite alternate;
 }
 .status-badge.disconnected {
     color: var(--text-ghost);
@@ -642,20 +643,20 @@ body {
 }
 
 .toast-success {
-    background: rgba(96, 216, 160, 0.12);
-    border: 1px solid rgba(96, 216, 160, 0.3);
+    background: #11241e;
+    border: 1px solid rgba(96, 216, 160, 0.35);
     color: var(--accent-green);
 }
 
 .toast-error {
-    background: var(--danger-dim);
-    border: 1px solid rgba(232, 96, 96, 0.3);
+    background: #211216;
+    border: 1px solid rgba(232, 96, 96, 0.35);
     color: var(--danger);
 }
 
 .toast-info {
-    background: var(--glow-dim);
-    border: 1px solid rgba(126, 180, 255, 0.2);
+    background: #111b2a;
+    border: 1px solid rgba(126, 180, 255, 0.25);
     color: var(--glow);
 }
 
@@ -663,7 +664,7 @@ body {
     background: none;
     border: none;
     color: inherit;
-    opacity: 0.92;
+    opacity: 1;
     cursor: pointer;
     font-size: 1rem;
     min-width: 24px;
@@ -817,6 +818,10 @@ body {
     border-color: rgba(126, 180, 255, 0.3);
     box-shadow: 0 0 0 3px rgba(126, 180, 255, 0.05);
 }
+.pem-field::placeholder, .message-field::placeholder {
+    color: var(--text-ghost);
+    opacity: 1;
+}
 
 .message-field {
     font-family: var(--sans);
@@ -912,6 +917,11 @@ body {
 @keyframes pulse-glow {
     from { opacity: 0.4; transform: scale(0.95); }
     to { opacity: 0.7; transform: scale(1.05); }
+}
+
+@keyframes pulse-badge {
+    from { box-shadow: 0 0 0 0 rgba(126, 180, 255, 0.1); }
+    to { box-shadow: 0 0 12px 1px rgba(126, 180, 255, 0.28); }
 }
 
 /* Responsive */

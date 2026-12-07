@@ -23,6 +23,82 @@ function check(name, ok, detail = '') {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ` -- ${detail}` : ''}`);
 }
 
+async function measureContrast(targetPage, selector, pseudo = null) {
+  return targetPage.evaluate(async ({ sel, ps }) => {
+    function parseRgb(str) {
+      const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/.exec(str);
+      if (!m) return null;
+      return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+    }
+    function blend(fg, bg) {
+      const a = fg.a;
+      return {
+        r: fg.r * a + bg.r * (1 - a),
+        g: fg.g * a + bg.g * (1 - a),
+        b: fg.b * a + bg.b * (1 - a),
+        a: 1,
+      };
+    }
+    function lum(c) {
+      const [r, g, b] = [c.r, c.g, c.b].map((v) => {
+        const s = v / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+    function ratio(c1, c2) {
+      const l1 = lum(c1), l2 = lum(c2);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    }
+    function effectiveBg(el) {
+      const layers = [];
+      let cur = el;
+      while (cur && cur.nodeType === 1) {
+        const bg = parseRgb(getComputedStyle(cur).backgroundColor);
+        if (bg && bg.a > 0) layers.push(bg);
+        cur = cur.parentElement;
+      }
+      const rootBg = parseRgb(getComputedStyle(document.body).backgroundColor) || { r: 6, g: 8, b: 13, a: 1 };
+      let acc = { ...rootBg, a: 1 };
+      for (let i = layers.length - 1; i >= 0; i--) {
+        acc = blend(layers[i], acc);
+      }
+      return acc;
+    }
+    function effectiveOpacity(el) {
+      let op = 1;
+      let cur = el;
+      while (cur && cur.nodeType === 1) {
+        op *= parseFloat(getComputedStyle(cur).opacity || '1');
+        cur = cur.parentElement;
+      }
+      return op;
+    }
+    const el = document.querySelector(sel);
+    if (!el) return null;
+    // Wait for any finite fade-in entry animations on `el` or its ancestors to settle.
+    const pendingAnims = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      for (const anim of cur.getAnimations()) {
+        const timing = anim.effect?.getComputedTiming?.();
+        if (timing && timing.iterations !== Infinity) {
+          pendingAnims.push(anim.finished.catch(() => {}));
+        }
+      }
+      cur = cur.parentElement;
+    }
+    if (pendingAnims.length > 0) await Promise.all(pendingAnims);
+    const cs = ps ? getComputedStyle(el, ps) : getComputedStyle(el);
+    const fgRaw = parseRgb(cs.color);
+    if (!fgRaw) return null;
+    const bg = effectiveBg(el);
+    const op = ps ? parseFloat(cs.opacity || '1') * effectiveOpacity(el) : effectiveOpacity(el);
+    const fg = blend({ ...fgRaw, a: fgRaw.a * op }, bg);
+    return { ratio: Number(ratio(fg, bg).toFixed(2)), opacity: cs.opacity };
+  }, { sel: selector, ps: pseudo });
+}
+
 const browser = await chromium.launch();
 const page = await browser.newPage();
 
@@ -43,8 +119,9 @@ check('page runs as an opaque (sandboxed) origin', (await page.evaluate(() => wi
 
 // --- The three example identities render ---------------------------------
 const identityList = page.locator('ul.identity-stack');
-check('identity stack uses semantic <ul> with accessible name',
+check('identity stack uses semantic <ul> with role="list" and accessible name',
   (await identityList.count()) === 1
+  && (await identityList.getAttribute('role')) === 'list'
   && (await identityList.getAttribute('aria-label')) === 'Identities');
 const cards = await page.locator('li.identity-card').count();
 check('three example identities render as semantic <li> cards with <article>',
@@ -84,7 +161,9 @@ check('banner sits above the identities', !!bannerBox && !!firstCard && bannerBo
 // Dismissable: a user who wants to stay must not be nagged to leave.
 await returnBanner.locator('button', { hasText: 'Stay here' }).click();
 await page.waitForTimeout(300);
-check('"Stay here" dismisses the banner', (await page.locator('.return-banner').count()) === 0);
+check('"Stay here" dismisses the banner and moves focus to Export All',
+  (await page.locator('.return-banner').count()) === 0
+  && (await page.locator('#export-all-btn').evaluate((el) => document.activeElement === el)));
 
 // --- The backup nag appears on exactly the un-backed-up ones -------------
 // Example data: 3xKm9Rvp is backed_up:true; the other two are false.
@@ -155,9 +234,10 @@ check('the single-key file holds that key',
   !!oneJson && oneJson.fingerprint === '7bNq2Wft' && !!oneJson.signing_key_pem, JSON.stringify(oneJson)?.slice(0, 60));
 const confirmBtn = unbackedCard.locator('button', { hasText: 'I found the file' });
 await confirmBtn.waitFor({ timeout: 5000 }).catch(() => {});
-check('download swaps the nag to an explicit confirmation with identity-scoped label',
+check('download swaps the nag to an explicit confirmation with identity-scoped label and aria-describedby',
   (await confirmBtn.count()) === 1
-  && (await confirmBtn.getAttribute('aria-label')) === 'I found the file for identity 7bNq2Wft');
+  && (await confirmBtn.getAttribute('aria-label')) === 'I found the file for identity 7bNq2Wft'
+  && (await confirmBtn.getAttribute('aria-describedby')) === 'card-backup-instructions-7bNq2Wft');
 await page.waitForFunction(
   () => document.activeElement?.getAttribute?.('aria-label') === 'I found the file for identity 7bNq2Wft',
   null,
@@ -262,9 +342,12 @@ await page.waitForSelector('.identity-card', { timeout: 20000 });
 check('after reload, two identities nag again', (await page.locator('.backup-nag').count()) === 2);
 const allBar = page.locator('.vault-section > .backup-nag');
 const exportAllLive = page.locator('.vault-section > .backup-live-region[role="status"][aria-live="polite"][aria-atomic="true"]');
-check('Export All polite live region is permanently mounted and initially empty',
+const vaultStatusLive = page.locator('.vault-section > .vault-status-live-region[role="status"][aria-live="polite"][aria-atomic="true"]');
+check('Export All and vault status polite live regions are permanently mounted and initially empty',
   (await exportAllLive.count()) === 1
-  && (await exportAllLive.innerText()).trim() === '');
+  && (await exportAllLive.innerText()).trim() === ''
+  && (await vaultStatusLive.count()) === 1
+  && (await vaultStatusLive.innerText()).trim() === '');
 async function exportAll(trigger) {
   const [d] = await Promise.all([page.waitForEvent('download', { timeout: 10000 }), trigger.click()]);
   await allBar.waitFor({ timeout: 5000 }).catch(() => {});
@@ -287,8 +370,9 @@ await page.waitForFunction(
   null,
   { timeout: 5000 },
 ).catch(() => {});
-check('Export All bar moves focus to I found the file and announces in live region',
+check('Export All bar moves focus to I found the file with aria-describedby and announces in live region',
   (await allBar.locator('button', { hasText: 'I found the file' }).evaluate((el) => document.activeElement === el))
+  && (await allBar.locator('button', { hasText: 'I found the file' }).getAttribute('aria-describedby')) === 'export-all-backup-instructions'
   && (await exportAllLive.count()) === 1
   && (await exportAllLive.innerText()).includes(allDl.suggestedFilename()));
 const allText = await allBar.locator('.backup-nag-text').innerText();
@@ -303,8 +387,9 @@ check('Export All raises no success toast', (await page.locator('.toast-success'
 // Dismissing is not confirming.
 await allBar.locator('button', { hasText: 'Dismiss' }).click();
 await allBar.waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
-check('Dismiss hides the bar and restores focus to Export All',
+check('Dismiss hides the bar, clears export live region, and restores focus to Export All',
   (await allBar.count()) === 0
+  && (await exportAllLive.innerText()).trim() === ''
   && (await exportAllBtn.evaluate((el) => document.activeElement === el)));
 check('Dismiss leaves both reminders in place', (await page.locator('.backup-nag').count()) === 2);
 
@@ -329,11 +414,16 @@ check('card reminders survive the full export until confirmed',
   (await page.locator('.identity-card .backup-nag').count()) === 2);
 await allBar.locator('button', { hasText: 'I found the file' }).click();
 await page.waitForFunction(() => document.querySelectorAll('.backup-nag').length === 0, null, { timeout: 5000 }).catch(() => {});
+await page.waitForFunction(
+  () => /Backup confirmed/i.test(document.querySelector('.vault-status-live-region')?.innerText || ''),
+  null,
+  { timeout: 5000 },
+).catch(() => {});
 check('confirming the full export clears both reminders, restores focus to Export All, and announces confirmation',
   (await page.locator('.backup-nag').count()) === 0
   && (await exportAllBtn.evaluate((el) => document.activeElement === el))
-  && (await exportAllLive.count()) === 1
-  && /Backup confirmed/i.test(await exportAllLive.innerText()));
+  && (await vaultStatusLive.count()) === 1
+  && /Backup confirmed/i.test(await vaultStatusLive.innerText()));
 
 // --- Accessibility: lang, live regions, labels, dialogs, focus trap, Escape, focus rings (ghostkeys#74) ---
 check('document has lang="en"', (await page.locator('html').getAttribute('lang')) === 'en');
@@ -365,16 +455,32 @@ check('Set Default button has identity-scoped aria-label preserving visible text
 check('Remove button has identity-scoped aria-label preserving visible text',
   (await card3x.locator('button.action-delete').getAttribute('aria-label')) === 'Remove identity 3xKm9Rvp');
 
-// Delete confirmation prompt exposes alert role, contextual Yes/No labels, and moves/restores focus.
+// Set Default moves focus to Sign button and announces default change instead of dropping focus to body.
+const setDefaultBtn3x = card3x.locator('button', { hasText: /^Set Default$/ });
+await setDefaultBtn3x.focus();
+await setDefaultBtn3x.click();
+await page.waitForFunction(
+  () => document.activeElement?.id === 'sign-btn-3xKm9Rvp',
+  null,
+  { timeout: 5000 },
+).catch(() => {});
+check('Set Default moves focus to Sign button and announces default change',
+  (await card3x.locator('button.action-sign').evaluate((el) => document.activeElement === el))
+  && /set as default/i.test(await vaultStatusLive.innerText()));
+
+// Delete confirmation prompt exposes alert role, aria-describedby, contextual Yes/No labels, and moves/restores focus on No click and Escape.
 await card3x.locator('button.action-delete').click();
 const confirmPrompt = card3x.locator('.confirm-prompt');
 await confirmPrompt.waitFor({ timeout: 5000 }).catch(() => {});
 check('delete confirmation prompt exposes alert role',
   (await confirmPrompt.getAttribute('role')) === 'alert');
+const confirmYesBtn = card3x.locator('button.action-confirm-yes');
 const confirmNoBtn = card3x.locator('button', { hasText: /^No$/ });
-check('delete confirmation Yes/No buttons have identity-scoped labels',
-  (await card3x.locator('button.action-confirm-yes').getAttribute('aria-label')) === 'Yes, delete identity 3xKm9Rvp'
-  && (await confirmNoBtn.getAttribute('aria-label')) === 'No, keep identity 3xKm9Rvp');
+check('delete confirmation Yes/No buttons have identity-scoped labels and aria-describedby',
+  (await confirmYesBtn.getAttribute('aria-label')) === 'Yes, delete identity 3xKm9Rvp'
+  && (await confirmNoBtn.getAttribute('aria-label')) === 'No, keep identity 3xKm9Rvp'
+  && (await confirmYesBtn.getAttribute('aria-describedby')) === 'delete-confirm-prompt-3xKm9Rvp'
+  && (await confirmNoBtn.getAttribute('aria-describedby')) === 'delete-confirm-prompt-3xKm9Rvp');
 await page.waitForFunction(
   () => document.activeElement?.getAttribute?.('aria-label') === 'No, keep identity 3xKm9Rvp',
   null,
@@ -382,6 +488,20 @@ await page.waitForFunction(
 ).catch(() => {});
 check('clicking Remove moves focus to safe No confirmation button',
   await confirmNoBtn.evaluate((el) => document.activeElement === el));
+// Cancel via clicking No button.
+await confirmNoBtn.click();
+await confirmPrompt.waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
+await page.waitForFunction(
+  () => document.activeElement?.getAttribute?.('aria-label') === 'Remove identity 3xKm9Rvp',
+  null,
+  { timeout: 5000 },
+).catch(() => {});
+check('clicking No cancels inline delete confirmation and restores focus to Remove button',
+  (await confirmPrompt.count()) === 0
+  && (await card3x.locator('button.action-delete').evaluate((el) => document.activeElement === el)));
+// Cancel via Escape from No, and Escape from Yes.
+await card3x.locator('button.action-delete').click();
+await confirmPrompt.waitFor({ timeout: 5000 }).catch(() => {});
 await page.keyboard.press('Escape');
 await confirmPrompt.waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
 await page.waitForFunction(
@@ -389,7 +509,20 @@ await page.waitForFunction(
   null,
   { timeout: 5000 },
 ).catch(() => {});
-check('Escape cancels inline delete confirmation and restores focus to Remove button',
+check('Escape on No cancels inline delete confirmation and restores focus to Remove button',
+  (await confirmPrompt.count()) === 0
+  && (await card3x.locator('button.action-delete').evaluate((el) => document.activeElement === el)));
+await card3x.locator('button.action-delete').click();
+await confirmPrompt.waitFor({ timeout: 5000 }).catch(() => {});
+await confirmYesBtn.focus();
+await page.keyboard.press('Escape');
+await confirmPrompt.waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
+await page.waitForFunction(
+  () => document.activeElement?.getAttribute?.('aria-label') === 'Remove identity 3xKm9Rvp',
+  null,
+  { timeout: 5000 },
+).catch(() => {});
+check('Escape on Yes cancels inline delete confirmation and restores focus to Remove button',
   (await confirmPrompt.count()) === 0
   && (await card3x.locator('button.action-delete').evaluate((el) => document.activeElement === el)));
 
@@ -553,109 +686,49 @@ check('window-level Escape from document.body closes SignDialog, clears inert, a
   }))
   && (await signTrigger.evaluate((el) => document.activeElement === el)));
 
-// --- Dark-theme WCAG 1.4.3 AA contrast check (ghostkeys#75) ---
-const contrastReport = await page.evaluate(() => {
-  function parseRgb(str) {
-    const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/.exec(str);
-    if (!m) return null;
-    return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
-  }
-  function blend(fg, bg) {
-    const a = fg.a;
-    return {
-      r: fg.r * a + bg.r * (1 - a),
-      g: fg.g * a + bg.g * (1 - a),
-      b: fg.b * a + bg.b * (1 - a),
-      a: 1,
-    };
-  }
-  function lum(c) {
-    const chan = [c.r, c.g, c.b].map((v) => {
-      const s = v / 255;
-      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-    });
-    return 0.2126 * chan[0] + 0.7152 * chan[1] + 0.0722 * chan[2];
-  }
-  function ratio(c1, c2) {
-    const l1 = lum(c1), l2 = lum(c2);
-    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-  }
-  function effectiveBg(el) {
-    const layers = [];
-    let cur = el;
-    while (cur && cur.nodeType === 1) {
-      const bg = parseRgb(getComputedStyle(cur).backgroundColor);
-      if (bg && bg.a > 0) layers.push(bg);
-      cur = cur.parentElement;
-    }
-    let acc = { r: 6, g: 8, b: 13, a: 1 };
-    for (let i = layers.length - 1; i >= 0; i--) {
-      acc = blend(layers[i], acc);
-    }
-    return acc;
-  }
-  function effectiveOpacity(el) {
-    let op = 1;
-    let cur = el;
-    while (cur && cur.nodeType === 1) {
-      op *= parseFloat(getComputedStyle(cur).opacity || '1');
-      cur = cur.parentElement;
-    }
-    return op;
-  }
-  function measure(selector) {
-    const el = document.querySelector(selector);
-    if (!el) return null;
-    const fgRaw = parseRgb(getComputedStyle(el).color);
-    const bg = effectiveBg(el);
-    const fg = blend({ ...fgRaw, a: fgRaw.a * effectiveOpacity(el) }, bg);
-    return Number(ratio(fg, bg).toFixed(2));
-  }
-  return {
-    appSubtitle: measure('.app-subtitle'),
-    keyCount: measure('.key-count'),
-    fpLabel: measure('.fp-label'),
-    actionBtn: measure('.action-btn'),
-    appFooter: measure('.app-footer'),
-  };
-});
-check('dark-theme text elements meet WCAG AA >= 4.5:1 contrast',
-  Object.values(contrastReport).every((r) => typeof r === 'number' && r >= 4.5),
-  JSON.stringify(contrastReport));
-
-// Trigger a real polite toast via mock ImportResult to verify ToastItem, 24x24 close button, and focus-pause (WCAG 2.2.1).
+// Verify Cancel button close path also clears inert and restores focus.
 await importTrigger.click();
 await importDialog.waitFor({ timeout: 5000 });
-const dialogContrast = await page.evaluate(() => {
-  function parseRgb(str) {
-    const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/.exec(str);
-    return m ? { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) } : null;
-  }
-  function blend(fg, bg) {
-    const a = fg.a;
-    return { r: fg.r * a + bg.r * (1 - a), g: fg.g * a + bg.g * (1 - a), b: fg.b * a + bg.b * (1 - a), a: 1 };
-  }
-  function lum(c) {
-    const [r, g, b] = [c.r, c.g, c.b].map((v) => {
-      const s = v / 255;
-      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-    });
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  }
-  function ratio(c1, c2) {
-    const l1 = lum(c1), l2 = lum(c2);
-    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-  }
-  const dlgBg = parseRgb(getComputedStyle(document.getElementById('import-dialog')).backgroundColor);
-  const fl = parseRgb(getComputedStyle(document.querySelector('#import-dialog .field-label')).color);
-  const cb = parseRgb(getComputedStyle(document.querySelector('#import-dialog .close-btn')).color);
-  return {
-    fieldLabel: Number(ratio(blend(fl, dlgBg), dlgBg).toFixed(2)),
-    closeBtn: Number(ratio(blend(cb, dlgBg), dlgBg).toFixed(2)),
-  };
-});
-check('dialog .field-label and .close-btn meet WCAG AA >= 4.5:1 contrast',
-  dialogContrast.fieldLabel >= 4.5 && dialogContrast.closeBtn >= 4.5,
+await importDialog.locator('.dialog-footer button', { hasText: 'Cancel' }).click();
+await importDialog.waitFor({ state: 'detached', timeout: 5000 });
+check('Cancel button closes ImportDialog, clears inert, and restores focus to Import button',
+  (await importDialog.count()) === 0
+  && (await page.evaluate(() => {
+    const shell = document.getElementById('app-shell');
+    return !!shell && shell.inert === false && !shell.hasAttribute('inert');
+  }))
+  && (await importTrigger.evaluate((el) => document.activeElement === el)));
+
+// --- Dark-theme WCAG 1.4.3 AA contrast check (ghostkeys#75) ---
+const contrastReport = {
+  appSubtitle: (await measureContrast(page, '.app-subtitle'))?.ratio,
+  keyCount: (await measureContrast(page, '.key-count'))?.ratio,
+  fpLabel: (await measureContrast(page, '.fp-label'))?.ratio,
+  headerActionBtn: (await measureContrast(page, '#export-all-btn'))?.ratio,
+  cardActionBtn: (await measureContrast(page, '.card-inner .action-btn'))?.ratio,
+  appFooter: (await measureContrast(page, '.app-footer'))?.ratio,
+  labelPlaceholder: await measureContrast(page, '.label-input', '::placeholder'),
+};
+check('dark-theme text elements and card placeholders meet WCAG AA >= 4.5:1 contrast with opacity 1',
+  ['appSubtitle', 'keyCount', 'fpLabel', 'headerActionBtn', 'cardActionBtn', 'appFooter']
+    .every((k) => typeof contrastReport[k] === 'number' && contrastReport[k] >= 4.5)
+  && contrastReport.labelPlaceholder?.ratio >= 4.5
+  && contrastReport.labelPlaceholder?.opacity === '1',
+  JSON.stringify(contrastReport));
+
+// Trigger a real polite toast via mock ImportResult to verify ToastItem, 24x24 close button, and focus-pause + hover-pause (WCAG 2.2.1).
+await importTrigger.click();
+await importDialog.waitFor({ timeout: 5000 });
+const dialogContrast = {
+  fieldLabel: (await measureContrast(page, '#import-dialog .field-label'))?.ratio,
+  closeBtn: (await measureContrast(page, '#import-dialog .close-btn'))?.ratio,
+  pemPlaceholder: await measureContrast(page, '#import-pem-input', '::placeholder'),
+};
+check('dialog .field-label, .close-btn, and ::placeholder meet WCAG AA >= 4.5:1 contrast',
+  dialogContrast.fieldLabel >= 4.5
+  && dialogContrast.closeBtn >= 4.5
+  && dialogContrast.pemPlaceholder?.ratio >= 4.5
+  && dialogContrast.pemPlaceholder?.opacity === '1',
   JSON.stringify(dialogContrast));
 await importDialog.locator('textarea#import-pem-input').fill(
   '-----BEGIN GHOSTKEY_CERTIFICATE_V1-----\nAAAA\n-----END GHOSTKEY_CERTIFICATE_V1-----\n'
@@ -680,10 +753,10 @@ check('polite toast pauses auto-dismiss while focused', (await liveToast.count()
 await page.evaluate(() => {
   if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
 });
-await liveToast.waitFor({ state: 'detached', timeout: 7000 }).catch(() => {});
+await liveToast.waitFor({ state: 'detached', timeout: 8500 }).catch(() => {});
 check('polite toast auto-dismisses after focus leaves', (await liveToast.count()) === 0);
 
-// Trigger another polite toast and verify clicking close immediately dismisses it.
+// Trigger a second polite toast (also verifying timer restarts after drain) and verify hover-pause + manual close.
 await importTrigger.click();
 await importDialog.waitFor({ timeout: 5000 });
 await importDialog.locator('textarea#import-pem-input').fill(
@@ -692,62 +765,77 @@ await importDialog.locator('textarea#import-pem-input').fill(
 );
 await importDialog.locator('.dialog-footer button.btn-glow').click();
 await liveToast.waitFor({ timeout: 5000 });
+await liveToast.hover();
+await page.waitForTimeout(5400);
+check('polite toast pauses auto-dismiss while hovered', (await liveToast.count()) === 1);
+await page.mouse.move(10, 10);
 await liveToast.locator('button.toast-close').click();
 await liveToast.waitFor({ state: 'detached', timeout: 1500 });
 check('clicking toast close immediately dismisses the toast', (await liveToast.count()) === 0);
 
-// --- Deleting identities preserves focus and exposes empty-state external link cue ---
-const vaultLive = page.locator('.vault-section > .backup-live-region[role="status"][aria-live="polite"][aria-atomic="true"]');
-while ((await page.locator('.identity-card').count()) > 0) {
-  const firstCardLoc = page.locator('.identity-card').first();
-  await firstCardLoc.locator('button.action-delete').click();
-  await firstCardLoc.locator('button.action-confirm-yes').click();
-  await page.waitForTimeout(150);
-  const activeNotBody = await page.evaluate(() => document.activeElement !== document.body && document.activeElement !== null);
-  if (!activeNotBody) {
-    check('deleting an identity keeps focus off document.body', false);
-    break;
-  }
+// --- Deleting identities tests previous-neighbor, next-neighbor, and empty-vault focus + external link cue ---
+async function deleteCardAndWait(cardLoc) {
+  const beforeCount = await page.locator('.identity-card').count();
+  await cardLoc.locator('button.action-delete').click();
+  await cardLoc.locator('button.action-confirm-yes').click();
+  await page.waitForFunction(
+    (expected) => document.querySelectorAll('.identity-card').length === expected,
+    beforeCount - 1,
+    { timeout: 5000 },
+  );
 }
+// Currently 4 cards exist (3 example + mock1234). Delete last card -> previous neighbor (Hv5sRe8x).
+await deleteCardAndWait(page.locator('.identity-card').last());
+check('deleting the last identity moves focus to the previous card Sign button',
+  (await page.evaluate(() => document.activeElement?.id)) === 'sign-btn-Hv5sRe8x');
+// Delete first card (3xKm9Rvp) -> next neighbor (7bNq2Wft).
+await deleteCardAndWait(page.locator('.identity-card').first());
+check('deleting the first identity moves focus to the next card Sign button',
+  (await page.evaluate(() => document.activeElement?.id)) === 'sign-btn-7bNq2Wft');
+// Delete remaining two cards -> empty vault moves focus to Import button.
+await deleteCardAndWait(page.locator('.identity-card').first());
+await deleteCardAndWait(page.locator('.identity-card').first());
 check('deleting all identities moves focus to Import button and announces removal',
   (await page.locator('.empty-vault').count()) === 1
   && (await importTrigger.evaluate((el) => document.activeElement === el))
-  && (await vaultLive.count()) === 1
-  && /removed/i.test(await vaultLive.innerText()));
+  && (await vaultStatusLive.count()) === 1
+  && /removed/i.test(await vaultStatusLive.innerText()));
 const externalLink = page.locator('.empty-vault a.link-text[target="_blank"]');
 check('empty-state external link indicates new-tab behavior for screen readers',
   (await externalLink.count()) === 1
   && (await externalLink.getAttribute('rel'))?.includes('noopener')
   && /opens in a new tab/i.test(await externalLink.innerText()));
-const emptyHintContrast = await page.evaluate(() => {
-  function parseRgb(str) {
-    const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/.exec(str);
-    return m ? { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) } : null;
-  }
-  function lum(c) {
-    const [r, g, b] = [c.r, c.g, c.b].map((v) => {
-      const s = v / 255;
-      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-    });
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  }
-  const el = document.querySelector('.empty-hint');
-  if (!el) return 0;
-  const fg = parseRgb(getComputedStyle(el).color);
-  const bg = { r: 6, g: 8, b: 13 };
-  const l1 = lum(fg), l2 = lum(bg);
-  return Number(((Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)).toFixed(2));
-});
+const emptyHintContrast = (await measureContrast(page, '.empty-hint'))?.ratio;
 check('empty-state .empty-hint meets WCAG AA >= 4.5:1 contrast',
-  emptyHintContrast >= 4.5, String(emptyHintContrast));
+  typeof emptyHintContrast === 'number' && emptyHintContrast >= 4.5, String(emptyHintContrast));
 
-// --- Error toast persists past 5s without auto-dismissing (WCAG 2.2.1) ---
+// --- Error toast persists while a coexisting polite toast auto-dismisses, and clears contrast (WCAG 2.2.1 & 1.4.3) ---
 const errPage = await browser.newPage();
+const errPageErrors = [];
+errPage.on('pageerror', (e) => errPageErrors.push(`errPage pageerror: ${e.message}`));
 await errPage.goto(`${VAULT_URL}#import=bad`, { waitUntil: 'networkidle' });
 const errToast = errPage.locator('.toast-container > .toast-region[role="alert"][aria-live="assertive"] .toast.toast-error');
 await errToast.waitFor({ timeout: 10000 });
-await errPage.waitForTimeout(5400);
-check('error toast persists past 5 seconds without auto-dismissing', (await errToast.count()) === 1);
+const errToastCloseContrast = (await measureContrast(errPage, '.toast-error .toast-close'))?.ratio;
+check('error toast close button meets WCAG AA >= 4.5:1 contrast on opaque toast background',
+  typeof errToastCloseContrast === 'number' && errToastCloseContrast >= 4.5, String(errToastCloseContrast));
+// Trigger a polite toast alongside the error toast so the timer loop actively runs and filters out the error toast.
+await errPage.locator('#import-vault-btn').click();
+const errImportDlg = errPage.locator('#import-dialog');
+await errImportDlg.waitFor({ timeout: 5000 });
+await errImportDlg.locator('textarea#import-pem-input').fill(
+  '-----BEGIN GHOSTKEY_CERTIFICATE_V1-----\nAAAA\n-----END GHOSTKEY_CERTIFICATE_V1-----\n'
+  + '-----BEGIN ED25519_SIGNING_KEY_V1-----\nBBBB\n-----END ED25519_SIGNING_KEY_V1-----',
+);
+await errImportDlg.locator('.dialog-footer button.btn-glow').click();
+const errPagePoliteToast = errPage.locator('.toast-container > .toast-region[role="status"][aria-live="polite"] .toast.toast-success');
+await errPagePoliteToast.waitFor({ timeout: 5000 });
+await errPagePoliteToast.waitFor({ state: 'detached', timeout: 8500 }).catch(() => {});
+check('coexisting polite toast auto-dismisses while error toast persists past 5 seconds',
+  (await errPagePoliteToast.count()) === 0
+  && (await errToast.count()) === 1
+  && errPageErrors.length === 0,
+  errPageErrors.join(' | '));
 await errToast.locator('button.toast-close').click();
 await errToast.waitFor({ state: 'detached', timeout: 1500 });
 check('error toast dismisses when user clicks close button', (await errToast.count()) === 0);

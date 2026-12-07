@@ -93,7 +93,12 @@ pub fn use_modal_focus_and_escape(dialog_id: &'static str, on_close: EventHandle
                 for i in 0..nodes.length() {
                     if let Some(node) = nodes.item(i) {
                         if let Ok(el) = node.dyn_into::<web_sys::HtmlElement>() {
-                            focusables.push(el);
+                            if el.tab_index() >= 0
+                                && !el.hidden()
+                                && el.get_attribute("aria-hidden").as_deref() != Some("true")
+                            {
+                                focusables.push(el);
+                            }
                         }
                     }
                 }

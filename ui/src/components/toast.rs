@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use dioxus::prelude::*;
 
@@ -10,8 +11,6 @@ pub struct Toast {
     pub message: String,
     pub kind: ToastKind,
     id: u64,
-    hovered: bool,
-    focused: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -41,6 +40,39 @@ pub(crate) fn advance_auto_dismiss(elapsed_ms: u32, paused: bool, step_ms: u32) 
 static TOASTS: GlobalSignal<Vec<Toast>> = GlobalSignal::new(Vec::new);
 static TOAST_COUNTER: GlobalSignal<u64> = GlobalSignal::new(|| 0);
 
+// Keep pointer/focus pause flags outside the reactive `TOASTS` signal so
+// hovering or focusing a toast never triggers unnecessary re-renders inside
+// live regions.
+thread_local! {
+    static HOVERED_TOASTS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+    static FOCUSED_TOASTS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+}
+
+fn is_toast_paused(id: u64) -> bool {
+    HOVERED_TOASTS.with(|s| s.borrow().contains(&id))
+        || FOCUSED_TOASTS.with(|s| s.borrow().contains(&id))
+}
+
+fn clear_toast_pause_state(id: u64) {
+    HOVERED_TOASTS.with(|s| {
+        s.borrow_mut().remove(&id);
+    });
+    FOCUSED_TOASTS.with(|s| {
+        s.borrow_mut().remove(&id);
+    });
+}
+
+fn now_ms() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::now()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        0.0
+    }
+}
+
 pub fn show(message: impl Into<String>, kind: ToastKind) {
     let id = {
         let mut c = TOAST_COUNTER.write();
@@ -51,23 +83,29 @@ pub fn show(message: impl Into<String>, kind: ToastKind) {
         message: message.into(),
         kind,
         id,
-        hovered: false,
-        focused: false,
     });
 }
 
 fn set_toast_hovered(id: u64, hovered: bool) {
-    let mut toasts = TOASTS.write();
-    if let Some(t) = toasts.iter_mut().find(|t| t.id == id) {
-        t.hovered = hovered;
-    }
+    HOVERED_TOASTS.with(|s| {
+        let mut set = s.borrow_mut();
+        if hovered {
+            set.insert(id);
+        } else {
+            set.remove(&id);
+        }
+    });
 }
 
 fn set_toast_focused(id: u64, focused: bool) {
-    let mut toasts = TOASTS.write();
-    if let Some(t) = toasts.iter_mut().find(|t| t.id == id) {
-        t.focused = focused;
-    }
+    FOCUSED_TOASTS.with(|s| {
+        let mut set = s.borrow_mut();
+        if focused {
+            set.insert(id);
+        } else {
+            set.remove(&id);
+        }
+    });
 }
 
 #[component]
@@ -84,26 +122,36 @@ pub fn ToastContainer() -> Element {
             timer_active.set(true);
             spawn(async move {
                 let mut elapsed: HashMap<u64, u32> = HashMap::new();
+                let mut last_ts = now_ms();
                 loop {
                     gloo_timers::future::sleep(std::time::Duration::from_millis(
                         AUTO_DISMISS_TICK_MS as u64,
                     ))
                     .await;
-                    let snapshot: Vec<(u64, bool)> = TOASTS
+                    let current_ts = now_ms();
+                    let step_ms = if current_ts > last_ts {
+                        ((current_ts - last_ts) as u32).clamp(1, 1_000)
+                    } else {
+                        AUTO_DISMISS_TICK_MS
+                    };
+                    last_ts = current_ts;
+
+                    let snapshot: Vec<u64> = TOASTS
                         .peek()
                         .iter()
                         .filter(|t| should_auto_dismiss(&t.kind))
-                        .map(|t| (t.id, t.hovered || t.focused))
+                        .map(|t| t.id)
                         .collect();
                     if snapshot.is_empty() {
                         timer_active.set(false);
                         break;
                     }
-                    elapsed.retain(|id, _| snapshot.iter().any(|(sid, _)| sid == id));
+                    elapsed.retain(|id, _| snapshot.contains(id));
                     let mut expired: Vec<u64> = Vec::new();
-                    for (id, paused) in snapshot {
+                    for id in snapshot {
+                        let paused = is_toast_paused(id);
                         let entry = elapsed.entry(id).or_insert(0);
-                        *entry = advance_auto_dismiss(*entry, paused, AUTO_DISMISS_TICK_MS);
+                        *entry = advance_auto_dismiss(*entry, paused, step_ms);
                         if *entry >= AUTO_DISMISS_MS {
                             expired.push(id);
                         }
@@ -112,6 +160,7 @@ pub fn ToastContainer() -> Element {
                         TOASTS.write().retain(|t| !expired.contains(&t.id));
                         for id in expired {
                             elapsed.remove(&id);
+                            clear_toast_pause_state(id);
                         }
                     }
                 }
@@ -180,7 +229,10 @@ fn ToastItem(toast: Toast) -> Element {
                 class: "toast-close",
                 title: "Dismiss notification",
                 aria_label: "Dismiss notification",
-                onclick: move |_| TOASTS.write().retain(|t| t.id != id),
+                onclick: move |_| {
+                    clear_toast_pause_state(id);
+                    TOASTS.write().retain(|t| t.id != id);
+                },
                 span { aria_hidden: "true", "\u{00d7}" }
             }
         }

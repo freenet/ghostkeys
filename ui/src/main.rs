@@ -98,16 +98,19 @@ fn App() -> Element {
     });
 
     let status = api::state::CONNECTION_STATUS.read();
-    let modal_open = components::ghostkey_list::is_modal_open();
 
     rsx! {
         document::Stylesheet { href: STYLE }
         div { class: "scene",
             div { class: "scene-grain", aria_hidden: "true" }
+            // `#app-shell` is marked `inert` solely by `modal_a11y` while a
+            // dialog is open. `VaultDialogs` and `ToastContainer` stay sibling
+            // subtrees so dialogs stay interactive and toasts triggered inside
+            // modals (e.g. "Copied to clipboard") remain reachable to screen
+            // readers.
             div {
                 id: "app-shell",
                 class: "app-shell",
-                inert: modal_open.then_some(""),
                 header { class: "app-header",
                     div { class: "logo-mark", aria_hidden: "true" }
                     h1 { class: "app-title",
