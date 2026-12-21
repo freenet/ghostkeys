@@ -977,6 +977,131 @@ check('a refused delete returns focus to Remove',
   (await focused()) === 'remove-btn-Hv5sRe8x');
 check('a refused delete leaves Remove available to retry',
   (await cardFor('Hv5sRe8x').locator('button.action-delete').count()) === 1);
+// --- No file? The backup text itself (ghostkeys#73) ------------------------
+// Firefox and Safari block the download silently under the gateway's shell
+// CSP (freenet-core#6629), so the user must always have a way to keep a copy
+// that does not depend on a file arriving. It is the private key, so it is
+// hidden until the user has read the warning and asked for it.
+await page.reload({ waitUntil: 'networkidle' });
+await page.waitForSelector('.identity-card', { timeout: 20000 });
+const fbCard = page.locator('.identity-card', { has: page.locator('code', { hasText: '7bNq2Wft' }) });
+const [fbDl] = await Promise.all([page.waitForEvent('download', { timeout: 10000 }),
+  fbCard.locator('button', { hasText: 'Back up' }).click()]);
+const fbFile = await readDownload(fbDl);
+const fbNagText = await fbCard.locator('.backup-nag-text').innerText();
+check('confirmation says a blocked download is possible and what to do',
+  /block/i.test(fbNagText) && /copy the backup text/i.test(fbNagText), fbNagText);
+check('backup text is not on screen before it is asked for',
+  (await fbCard.locator('textarea').count()) === 0);
+await fbCard.locator('button', { hasText: 'Copy the backup text instead' }).click();
+const keyWarning = fbCard.locator('.backup-key-warning');
+await keyWarning.waitFor({ timeout: 5000 }).catch(() => {});
+check('asking for the text first shows a private-key warning',
+  /private key/i.test(await keyWarning.innerText().catch(() => '')));
+check('the warning alone does not reveal the text', (await fbCard.locator('textarea').count()) === 0);
+await fbCard.locator('button', { hasText: 'Show the backup text' }).click();
+const fbText = fbCard.locator('textarea.backup-text');
+await fbText.waitFor({ timeout: 5000 }).catch(() => {});
+const shown = await fbText.inputValue().catch(() => '');
+check('the text shown is exactly the backup file', shown.length > 0 && shown === fbFile, shown.slice(0, 40));
+check('the text box is read-only', await fbText.evaluate((t) => t.readOnly).catch(() => false));
+check('revealing does not clear the reminder', (await fbCard.locator('.backup-nag').count()) === 1);
+await fbCard.locator('button', { hasText: 'Copy' }).first().click();
+await fbCard.locator('.copy-status').waitFor({ timeout: 5000 }).catch(() => {});
+check('Copy reports whether it worked', (await fbCard.locator('.copy-status').count()) === 1);
+await fbCard.locator('button', { hasText: 'Hide' }).click();
+await page.waitForTimeout(300);
+check('Hide puts the text away', (await fbCard.locator('textarea').count()) === 0);
+await fbCard.locator('button', { hasText: 'Copy the backup text instead' }).click();
+check('re-opening starts at the warning, not the text',
+  (await fbCard.locator('textarea').count()) === 0 && (await fbCard.locator('.backup-key-warning').count()) === 1);
+await fbCard.locator('button', { hasText: 'Show the backup text' }).click();
+await fbCard.locator('button', { hasText: 'I saved it somewhere safe' }).click();
+await page.waitForTimeout(600);
+check('saying the text is saved clears that key\'s reminder',
+  (await fbCard.locator('.backup-nag').count()) === 0);
+check('the other key still nags', (await page.locator('.backup-nag').count()) === 1);
+
+// The Export All bar has the same way out.
+const [fbAll] = await Promise.all([page.waitForEvent('download', { timeout: 10000 }), exportAllBtn.click()]);
+await allBar.waitFor({ timeout: 5000 }).catch(() => {});
+const fbAllFile = await readDownload(fbAll);
+await allBar.locator('button', { hasText: 'Copy the backup text instead' }).click();
+await allBar.locator('button', { hasText: 'Show the backup text' }).click();
+const allShown = await allBar.locator('textarea.backup-text').inputValue().catch(() => '');
+check('Export All text is exactly the full backup file', allShown.length > 0 && allShown === fbAllFile);
+await allBar.locator('button', { hasText: 'Dismiss' }).click();
+await page.waitForTimeout(300);
+check('dismissing the bar takes the text off screen',
+  (await page.locator('textarea.backup-text').count()) === 0);
+
+// --- Import takes back what the vault gives out (ghostkeys#71) -----------
+// Pasted or picked as a file, single or full backup. The PEM inside the JSON
+// has to reach the delegate as PEM, not as the `\n`-escaped JSON string.
+const importBtn = page.locator('.header-actions button', { hasText: 'Import' });
+const dialog = page.locator('.dialog');
+const submit = dialog.locator('.dialog-footer button.btn-glow');
+await importBtn.click();
+await dialog.locator('textarea').fill(fbAllFile);
+check('a pasted full backup is recognised as 3 identities',
+  (await submit.innerText()) === 'Import 3 identities' && await submit.isEnabled(), await submit.innerText());
+await dialog.locator('textarea').fill(fbFile.slice(0, Math.floor(fbFile.length / 2)));
+const truncErr = await dialog.locator('.error-banner').innerText().catch(() => '');
+check('a truncated backup is refused with a position, not the key',
+  /line \d+, column \d+/.test(truncErr) && !/BEGIN/.test(truncErr) && await submit.isDisabled(), truncErr);
+await dialog.locator('textarea').fill('');
+await dialog.locator('input[type=file]').setInputFiles({
+  name: fbDl.suggestedFilename(), mimeType: 'application/json', buffer: Buffer.from(fbFile),
+});
+await dialog.locator('.picked-file').waitFor({ timeout: 5000 }).catch(() => {});
+check('a picked backup file is named, not dumped on screen',
+  (await dialog.locator('.picked-file').innerText().catch(() => '')).includes(fbDl.suggestedFilename())
+  && (await dialog.locator('textarea').count()) === 0);
+check('a picked single-key backup is importable',
+  (await submit.innerText()) === 'Import Identity' && await submit.isEnabled(), await submit.innerText());
+await submit.click();
+await dialog.waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
+check('importing a backup closes the dialog and says so',
+  (await dialog.count()) === 0
+  && /Imported 1 identity/.test(await page.locator('.toast').last().innerText().catch(() => '')));
+
+// --- Downloads inside the gateway shell (ghostkeys#73) ----------------------
+// On a real node the vault is framed by the shell, whose CSP is
+// `frame-src 'self'`. Firefox and Safari silently drop an `<a download>` started
+// in the frame, so the vault must hand the file to the shell's download proxy
+// (freenet-core#4067). The stand-in shell below only records what it is sent.
+const shellUrl = new URL('/shell-under-test.html', process.env.VAULT_URL).href;
+await page.route(shellUrl, (route) => route.fulfill({
+  contentType: 'text/html',
+  headers: { 'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; frame-src 'self'" },
+  body: `<!doctype html><script>
+    window.downloads = [];
+    addEventListener('message', (e) => {
+      if (e.data && e.data.__freenet_shell__ && e.data.type === 'download') window.downloads.push(e.data);
+    });
+  </script><iframe width="900" height="700"
+    sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals"
+    src="${process.env.VAULT_URL}"></iframe>`,
+}));
+await page.goto(shellUrl);
+const framed = page.frameLocator('iframe');
+const framedCard = framed.locator('.identity-card', { has: framed.locator('code', { hasText: '7bNq2Wft' }) });
+await framedCard.locator('button', { hasText: 'Back up' }).click({ timeout: 20000 });
+await page.waitForFunction(() => window.downloads.length === 1, null, { timeout: 5000 }).catch(() => {});
+const sent = await page.evaluate(() => window.downloads[0]);
+const sentJson = sent ? Buffer.from(sent.base64, 'base64').toString('utf8') : '';
+check('framed by the shell, Back up goes through the shell download proxy',
+  !!sent && /^ghostkey-7bNq2Wft-.*\.json$/.test(sent.filename) && sent.mimeType === 'application/json'
+    && JSON.parse(sentJson).fingerprint === '7bNq2Wft',
+  sent ? sent.filename : 'no message reached the shell');
+// The shell silently drops a second download within 2s.
+const firstAt = Date.now();
+await framedCard.locator('button', { hasText: 'Download again' }).click();
+await page.waitForFunction(() => window.downloads.length === 2, null, { timeout: 6000 }).catch(() => {});
+const gap = Date.now() - firstAt;
+check('a quick "Download again" is held until the shell will accept it',
+  (await page.evaluate(() => window.downloads.length)) === 2 && gap >= 1500, `${gap} ms`);
+
 
 // --- The console must be clean -------------------------------------------
 check('browser console has no errors', consoleErrors.length === 0, consoleErrors.slice(0, 3).join(' | '));
