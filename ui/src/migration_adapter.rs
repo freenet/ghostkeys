@@ -83,10 +83,11 @@
 //!   older copy is only deferred, never lost.
 //!
 //! The `UnionAllGenerations` policy re-imports keys deleted on a newer
-//! generation. That is behaviour-preserving, not a regression: the shipped
-//! sweep already re-imports every exportable legacy key on every startup, and
-//! ghostkeys has no deletion tombstones for the sweep to honour.
+//! generation. ghostkeys has no durable deletion tombstones for the sweep to
+//! honour, so removing an identity deletes it from the predecessors too
+//! ([`delete_from_predecessors`]).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use dioxus::logger::tracing::{info, warn};
@@ -492,6 +493,10 @@ impl<C: GkDelegateChannel, F: FnMut(GhostKeyInfo)> SuccessorSecretsIo for GkSucc
             Err(e) => return ItemWrite::permanent(format!("decode recovered credential: {e}")),
         };
 
+        if REMOVED.with_borrow(|removed| removed.contains(&fp)) {
+            return ItemWrite::already_authoritative();
+        }
+
         if self.imported_this_run.contains(&fp) {
             // A NEWER generation already supplied this credential in this
             // run. Declining here is what makes newest-wins hold under
@@ -633,9 +638,8 @@ impl<C: GkDelegateChannel, F: FnMut(GhostKeyInfo)> SuccessorSecretsIo for GkSucc
 /// there would strand every older generation's keys.
 ///
 /// The [`UnionAck`] acknowledges union's two hazards. Resurrection of
-/// deleted-by-absence secrets is behaviour-preserving for ghostkeys: the
-/// shipped sweep already re-imports every exportable legacy key on every
-/// startup, with no tombstones to honour. Run-scoped withholding
+/// deleted-by-absence secrets is handled at removal time, which deletes the
+/// predecessors' copies ([`delete_from_predecessors`]). Run-scoped withholding
 /// (freenet-migrate#15) is noted in the module docs.
 pub(crate) fn gk_secret_policy() -> SecretSelectionPolicy {
     SecretSelectionPolicy::UnionAllGenerations(
@@ -726,6 +730,69 @@ pub(crate) async fn run_crate_migration<C: GkDelegateChannel>(
     }
 
     (outcome, report)
+}
+
+thread_local! {
+    /// Identities the user removed during this page load. A sweep still running
+    /// may already have read one from a predecessor, and must not write it back.
+    static REMOVED: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+/// Delete `fingerprint` from every predecessor that lists it, so the next
+/// startup sweep cannot re-import it. Returns how many listed it and did not
+/// confirm the delete.
+///
+/// Only a predecessor that lists the identity is asked to delete it: delegates
+/// from before scoped permissions raise a prompt for a key the caller holds no
+/// grant on. One that does not answer the listing, or answers it with an error,
+/// is not counted: a delegate this node does not have looks exactly like that,
+/// and counting it would block every removal. So a predecessor that is present
+/// but too slow to list keeps its copy, and a later sweep can restore it. The
+/// predecessors are asked concurrently because an absent one can cost the full
+/// probe deadline.
+pub(crate) async fn delete_from_predecessors<C: GkDelegateChannel>(
+    channel: &C,
+    current: &DelegateKey,
+    table: &[([u8; 32], [u8; 32])],
+    fingerprint: &str,
+) -> usize {
+    REMOVED.with_borrow_mut(|removed| removed.insert(fingerprint.to_string()));
+
+    let survivors = lineage_from_table(table, current)
+        .into_iter()
+        .map(|entry| async move {
+            let key = DelegateKey::new(entry.delegate_key, CodeHash::new(entry.code_hash));
+            let Ok(GhostkeyResponse::GhostKeyList { keys }) = channel
+                .call(
+                    &key,
+                    GhostkeyRequest::ListGhostKeys,
+                    LEGACY_PROBE_TIMEOUT_SECS,
+                )
+                .await
+            else {
+                return false;
+            };
+            if !keys.iter().any(|k| k.fingerprint == fingerprint) {
+                return false;
+            }
+            !matches!(
+                channel
+                    .call(
+                        &key,
+                        GhostkeyRequest::DeleteGhostKey {
+                            fingerprint: fingerprint.to_string(),
+                        },
+                        DELEGATE_CALL_TIMEOUT_SECS,
+                    )
+                    .await,
+                Ok(GhostkeyResponse::Deleted { fingerprint: deleted }) if deleted == fingerprint
+            )
+        });
+    futures::future::join_all(survivors)
+        .await
+        .into_iter()
+        .filter(|survived| *survived)
+        .count()
 }
 
 /// Ask each predecessor that supplied keys which identity it treated as the
@@ -826,6 +893,172 @@ mod tests {
             LEGACY_DELEGATES.len(),
             "a current key not in the table skips nothing"
         );
+    }
+
+    /// Predecessors as `ListGhostKeys` and `DeleteGhostKey` see them. Delegate
+    /// `[n; 32]` holds `holds[n]`; one with no entry is not on the node and
+    /// never answers.
+    #[derive(Default)]
+    struct OlderDelegates {
+        holds: std::cell::RefCell<BTreeMap<u8, BTreeSet<String>>>,
+        refuses_delete: BTreeSet<u8>,
+        deletes: std::cell::RefCell<Vec<(u8, String)>>,
+        /// Fingerprints imported into the current delegate.
+        imports: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl OlderDelegates {
+        fn holding(holds: &[(u8, &[&str])]) -> Self {
+            let holds = holds
+                .iter()
+                .map(|(n, fps)| (*n, fps.iter().map(|f| f.to_string()).collect()))
+                .collect();
+            Self {
+                holds: std::cell::RefCell::new(holds),
+                ..Self::default()
+            }
+        }
+    }
+
+    impl GkDelegateChannel for OlderDelegates {
+        async fn call(
+            &self,
+            target: &DelegateKey,
+            request: GhostkeyRequest,
+            _timeout_secs: u64,
+        ) -> Result<GhostkeyResponse, DelegateCallError> {
+            let n = target.bytes()[0];
+            if n == CURRENT {
+                let GhostkeyRequest::ImportGhostKey {
+                    certificate_pem, ..
+                } = request
+                else {
+                    panic!("unexpected request to the current delegate: {request:?}");
+                };
+                self.imports.borrow_mut().push(certificate_pem.clone());
+                return Ok(GhostkeyResponse::ImportResult {
+                    fingerprint: certificate_pem,
+                    notary_info: String::new(),
+                });
+            }
+            let Some(held) = self.holds.borrow().get(&n).cloned() else {
+                return Err(DelegateCallError::TimedOut);
+            };
+            Ok(match request {
+                GhostkeyRequest::ListGhostKeys => GhostkeyResponse::GhostKeyList {
+                    keys: held
+                        .into_iter()
+                        .map(|fingerprint| GhostKeyInfo {
+                            fingerprint,
+                            label: None,
+                            notary_info: String::new(),
+                            verifying_key_bytes: None,
+                            backed_up: false,
+                        })
+                        .collect(),
+                },
+                GhostkeyRequest::DeleteGhostKey { fingerprint } => {
+                    self.deletes.borrow_mut().push((n, fingerprint.clone()));
+                    if self.refuses_delete.contains(&n) {
+                        GhostkeyResponse::Error {
+                            message: "refused".into(),
+                        }
+                    } else {
+                        self.holds
+                            .borrow_mut()
+                            .get_mut(&n)
+                            .unwrap()
+                            .remove(&fingerprint);
+                        GhostkeyResponse::Deleted { fingerprint }
+                    }
+                }
+                GhostkeyRequest::HasIdentity => GhostkeyResponse::IdentityPresence {
+                    usable: held.len(),
+                    unusable: 0,
+                },
+                GhostkeyRequest::ExportAllGhostKeys => GhostkeyResponse::ExportAllResult {
+                    keys: held
+                        .into_iter()
+                        .map(|fingerprint| ghostkey_common::ExportedGhostKey {
+                            certificate_pem: fingerprint.clone(),
+                            signing_key_pem: String::new(),
+                            label: None,
+                            notary_info: String::new(),
+                            fingerprint,
+                        })
+                        .collect(),
+                },
+                GhostkeyRequest::GetDefaultKey => {
+                    GhostkeyResponse::DefaultKeyResult { fingerprint: None }
+                }
+                other => panic!("unexpected request to a predecessor: {other:?}"),
+            })
+        }
+    }
+
+    const CURRENT: u8 = 9;
+
+    fn forget(node: &OlderDelegates, fingerprint: &str) -> usize {
+        let table: Vec<([u8; 32], [u8; 32])> = [1, 2, 3, CURRENT]
+            .iter()
+            .map(|n| ([*n; 32], [*n; 32]))
+            .collect();
+        let current = DelegateKey::new([CURRENT; 32], CodeHash::new([CURRENT; 32]));
+        futures::executor::block_on(delete_from_predecessors(
+            node,
+            &current,
+            &table,
+            fingerprint,
+        ))
+    }
+
+    /// Otherwise the next startup sweep re-imports the removed identity.
+    #[test]
+    fn removal_deletes_every_older_copy_and_only_that_identity() {
+        // Delegate 3 is absent from this node.
+        let node = OlderDelegates::holding(&[(1, &["gone", "kept"]), (2, &["gone"])]);
+        assert_eq!(forget(&node, "gone"), 0);
+        assert_eq!(
+            *node.holds.borrow(),
+            *OlderDelegates::holding(&[(1, &["kept"]), (2, &[])])
+                .holds
+                .borrow()
+        );
+    }
+
+    /// Delegates from before scoped permissions prompt the user when asked to
+    /// delete a key they do not hold, so none may be asked to.
+    #[test]
+    fn a_predecessor_that_does_not_list_the_identity_is_not_asked_to_delete_it() {
+        let node = OlderDelegates::holding(&[(1, &["gone"]), (2, &["kept"]), (3, &[])]);
+        forget(&node, "gone");
+        assert_eq!(*node.deletes.borrow(), vec![(1, "gone".to_string())]);
+    }
+
+    /// A sweep running alongside a removal may already hold the older copy.
+    #[test]
+    fn a_sweep_does_not_write_back_an_identity_removed_this_page_load() {
+        let mut node = OlderDelegates::holding(&[(1, &["removed-mid-sweep", "other"])]);
+        // The predecessor keeps its copy, standing in for one already read.
+        node.refuses_delete.insert(1);
+        forget(&node, "removed-mid-sweep");
+
+        let current = DelegateKey::new([CURRENT; 32], CodeHash::new([CURRENT; 32]));
+        futures::executor::block_on(run_crate_migration(
+            &node,
+            &current,
+            &[([1; 32], [1; 32])],
+            Some(vec![]),
+            |_| {},
+        ));
+        assert_eq!(*node.imports.borrow(), vec!["other".to_string()]);
+    }
+
+    #[test]
+    fn an_older_copy_that_will_not_delete_is_reported() {
+        let mut node = OlderDelegates::holding(&[(1, &["gone"]), (2, &["gone"])]);
+        node.refuses_delete.insert(2);
+        assert_eq!(forget(&node, "gone"), 1);
     }
 
     /// The default-identity carry-across is WIRED IN, gated on a pass that

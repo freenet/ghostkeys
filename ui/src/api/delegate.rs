@@ -674,6 +674,28 @@ pub async fn send_request(request: GhostkeyRequest) -> Result<GhostkeyResponse, 
                 })
                 .collect(),
         }),
+        // Logged so the browser checks can see that the request was really
+        // sent, and answered late so they can see the card wait for the reply.
+        // Opening the page with `#refuse-delete` makes one fixture key fail.
+        GhostkeyRequest::DeleteGhostKey { fingerprint } => {
+            dioxus::logger::tracing::info!("stub received DeleteGhostKey {fingerprint}");
+            #[cfg(target_arch = "wasm32")]
+            gloo_timers::future::sleep(std::time::Duration::from_millis(1500)).await;
+            #[cfg(target_arch = "wasm32")]
+            let refuse = fingerprint == "Hv5sRe8x"
+                && web_sys::window()
+                    .and_then(|w| w.location().hash().ok())
+                    .is_some_and(|hash| hash == "#refuse-delete");
+            #[cfg(not(target_arch = "wasm32"))]
+            let refuse = false;
+            if refuse {
+                Ok(GhostkeyResponse::Error {
+                    message: "stub refuses to delete this one".into(),
+                })
+            } else {
+                Ok(GhostkeyResponse::Deleted { fingerprint })
+            }
+        }
         // One identity that cannot sign, so `cargo make dev` shows the warning
         // banner. Reproducing it for real would mean deliberately destroying a
         // signing key.

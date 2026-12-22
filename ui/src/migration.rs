@@ -470,6 +470,32 @@ pub async fn try_migrate(already_held: Option<Vec<String>>) {
     let _ = already_held;
 }
 
+/// Delete `fingerprint` from every previous delegate version that holds it, so
+/// the next sweep cannot bring a removed identity back. Returns how many copies
+/// survived.
+pub async fn delete_older_copies(fingerprint: &str) -> usize {
+    #[cfg(all(
+        target_family = "wasm",
+        not(any(feature = "no-sync", feature = "example-data"))
+    ))]
+    return crate::migration_adapter::delete_from_predecessors(
+        &crate::migration_adapter::NodeChannel,
+        &crate::api::delegate::get_current_delegate_key(),
+        crate::migration_adapter::LEGACY_DELEGATES,
+        fingerprint,
+    )
+    .await;
+
+    #[cfg(not(all(
+        target_family = "wasm",
+        not(any(feature = "no-sync", feature = "example-data"))
+    )))]
+    {
+        let _ = fingerprint;
+        0
+    }
+}
+
 #[cfg(all(
     target_family = "wasm",
     not(any(feature = "no-sync", feature = "example-data"))

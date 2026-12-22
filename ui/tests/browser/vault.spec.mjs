@@ -103,7 +103,9 @@ const browser = await chromium.launch();
 const page = await browser.newPage();
 
 const consoleErrors = [];
+const consoleLines = [];
 page.on('console', (m) => {
+  consoleLines.push(m.text());
   // `_dioxus` is the debug build's hot-reload socket; it does not exist in a
   // release bundle and is not something the vault ships.
   if (m.type() === 'error' && !m.text().includes('_dioxus')) consoleErrors.push(m.text());
@@ -932,6 +934,49 @@ check('prefers-reduced-motion zeroes staggered animation-delay and minimizes ani
   && parseFloat(reducedMotion.duration) <= 0.001,
   JSON.stringify({ before: delayBeforeReduced, after: reducedMotion }));
 await page.emulateMedia({ reducedMotion: 'no-preference' });
+
+// --- Remove reaches the delegate, and only then drops the card (ghostkeys#72)
+const cardFor = (fp) => page.locator('.identity-card', { has: page.locator('code', { hasText: fp }) });
+const sawDelete = (fp) => consoleLines.some((l) => l.includes(`stub received DeleteGhostKey ${fp}`));
+const removeCard = async (fp) => {
+  await cardFor(fp).locator('button.action-delete').click();
+  await cardFor(fp).locator('button.action-confirm-yes').click();
+};
+// `false` rather than a thrown timeout, so one failure still reports the rest.
+const eventually = (promise) => promise.then(() => true, () => false);
+
+await page.goto(`${VAULT_URL}#refuse-delete`, { waitUntil: 'networkidle' });
+await page.reload({ waitUntil: 'networkidle' });
+await page.waitForSelector('.identity-card', { timeout: 20000 });
+consoleLines.length = 0;
+const removalStatus = page.locator('.vault-section > .vault-status-live-region');
+const focused = () => page.evaluate(() => document.activeElement?.id);
+check('no delete is sent before the user asks', !sawDelete('7bNq2Wft'));
+await removeCard('7bNq2Wft');
+await page.waitForTimeout(300);
+check('the delegate receives the delete', sawDelete('7bNq2Wft'));
+check('the card stays until the delegate replies', (await cardFor('7bNq2Wft').count()) === 1);
+check('the card says it is being removed',
+  (await cardFor('7bNq2Wft').getByText('Removing').count()) === 1);
+check('keyboard focus stays on the card while it is being removed',
+  (await focused()) === 'removing-7bNq2Wft');
+check('removal is not announced before the delegate confirms it',
+  !/removed/i.test(await removalStatus.innerText()));
+check('a second Remove cannot be started while the first is pending',
+  (await cardFor('7bNq2Wft').locator('button.action-delete, button.action-confirm-yes').count()) === 0);
+check('the card goes once the delegate replies Deleted',
+  await eventually(cardFor('7bNq2Wft').waitFor({ state: 'detached', timeout: 10000 })));
+check('removal is announced once confirmed', /removed/i.test(await removalStatus.innerText()));
+
+await removeCard('Hv5sRe8x');
+check('a refused delete shows the reason',
+  await eventually(page.getByText('stub refuses to delete this one').waitFor({ timeout: 10000 })));
+check('the delegate received the refused delete', sawDelete('Hv5sRe8x'));
+check('a refused delete keeps the card', (await cardFor('Hv5sRe8x').count()) === 1);
+check('a refused delete returns focus to Remove',
+  (await focused()) === 'remove-btn-Hv5sRe8x');
+check('a refused delete leaves Remove available to retry',
+  (await cardFor('Hv5sRe8x').locator('button.action-delete').count()) === 1);
 
 // --- The console must be clean -------------------------------------------
 check('browser console has no errors', consoleErrors.length === 0, consoleErrors.slice(0, 3).join(' | '));
