@@ -1,5 +1,5 @@
 use dioxus::prelude::*;
-use ghostkey_common::{GhostKeyInfo, GhostkeyRequest, GhostkeyResponse};
+use ghostkey_common::{ExportedGhostKey, GhostKeyInfo, GhostkeyRequest, GhostkeyResponse};
 
 use super::toast::{self, ToastKind};
 use crate::api;
@@ -92,9 +92,83 @@ pub(crate) fn split_combined_pem(input: &str) -> Result<(String, String), String
     }
 }
 
+/// One identity to hand the delegate.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ImportItem {
+    pub certificate_pem: String,
+    pub signing_key_pem: String,
+    /// The name a vault backup carried. `None` for a freenet.org paste.
+    pub label: Option<String>,
+}
+
+/// Parse whatever the user gave the Import dialog: the vault's own backup
+/// (the JSON that Back up and Export All write, and that the "copy the
+/// backup text" fallback shows), or the PEM text from freenet.org.
+///
+/// The vault tells users to restore from a backup, so the restore path has to
+/// accept the file the vault itself produces (ghostkeys#71). Before this, a
+/// single-key backup pasted here handed the delegate PEM with literal `\n`
+/// escapes, and an Export All file was rejected for extra blocks.
+pub(crate) fn parse_import_text(input: &str) -> Result<Vec<ImportItem>, String> {
+    // A file saved by Notepad can start with a byte-order mark.
+    let trimmed = input.trim_start_matches('\u{feff}').trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return parse_backup_json(trimmed);
+    }
+    let (certificate_pem, signing_key_pem) = split_combined_pem(input)?;
+    Ok(vec![ImportItem {
+        certificate_pem,
+        signing_key_pem,
+        label: None,
+    }])
+}
+
+/// A single `ExportedGhostKey` (Back up) or an array of them (Export All).
+fn parse_backup_json(text: &str) -> Result<Vec<ImportItem>, String> {
+    let parsed = if text.starts_with('[') {
+        serde_json::from_str::<Vec<ExportedGhostKey>>(text)
+    } else {
+        serde_json::from_str::<ExportedGhostKey>(text).map(|k| vec![k])
+    };
+    // Report only where it broke. serde's own message can quote the
+    // offending value, which here may be a private key.
+    let keys = parsed.map_err(|e| {
+        format!(
+            "This looks like a vault backup, but it could not be read (line {}, column {}). Paste the whole file, from the first {{ or [ to the last }} or ].",
+            e.line(),
+            e.column()
+        )
+    })?;
+    if keys.is_empty() {
+        return Err("This backup contains no identities.".into());
+    }
+    Ok(keys
+        .into_iter()
+        .map(|k| ImportItem {
+            certificate_pem: k.certificate_pem,
+            signing_key_pem: k.signing_key_pem,
+            label: k.label.filter(|l| !l.trim().is_empty()),
+        })
+        .collect())
+}
+
+/// Largest file the picker will read. A backup holding hundreds of
+/// identities is still well under this; anything bigger is not one.
+const MAX_IMPORT_FILE_BYTES: u64 = 1024 * 1024;
+
+/// "1 identity" / "3 identities".
+fn identities(n: usize) -> String {
+    if n == 1 {
+        "1 identity".into()
+    } else {
+        format!("{n} identities")
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::split_combined_pem;
+    use super::{parse_import_text, split_combined_pem};
+    use ghostkey_common::ExportedGhostKey;
 
     const CERT: &str =
         "-----BEGIN GHOSTKEY_CERTIFICATE_V1-----\nAAAA\n-----END GHOSTKEY_CERTIFICATE_V1-----";
@@ -236,35 +310,150 @@ mod tests {
         assert!(split_combined_pem("").is_err());
         assert!(split_combined_pem("   \n\n  \n").is_err());
     }
+    fn backup(fp: &str, label: Option<&str>) -> ExportedGhostKey {
+        ExportedGhostKey {
+            fingerprint: fp.into(),
+            certificate_pem: CERT.into(),
+            signing_key_pem: SK.into(),
+            label: label.map(Into::into),
+            notary_info: "donation_amount:20".into(),
+        }
+    }
+
+    /// The exact bytes Back up writes: one pretty-printed object. The PEM
+    /// inside must come back with real newlines, not the `\n` escapes the
+    /// old PEM-scan path handed the delegate (ghostkeys#71).
+    #[test]
+    fn imports_single_key_backup() {
+        let json = serde_json::to_string_pretty(&backup("fp1", Some("Chat"))).unwrap();
+        let items = parse_import_text(&json).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].certificate_pem, CERT);
+        assert_eq!(items[0].signing_key_pem, SK);
+        assert_eq!(items[0].label.as_deref(), Some("Chat"));
+    }
+
+    /// The exact bytes Export All writes: an array. Two identities used to
+    /// be rejected as "extra PEM blocks".
+    #[test]
+    fn imports_export_all_backup() {
+        let json =
+            serde_json::to_string_pretty(&vec![backup("fp1", None), backup("fp2", Some(" "))])
+                .unwrap();
+        let items = parse_import_text(&json).unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items
+            .iter()
+            .all(|i| i.certificate_pem == CERT && i.signing_key_pem == SK));
+        // A blank label is no label.
+        assert!(items.iter().all(|i| i.label.is_none()));
+    }
+
+    /// A backup saved through a Windows editor: byte-order mark, CRLF,
+    /// surrounding whitespace.
+    #[test]
+    fn imports_backup_with_bom_and_crlf() {
+        let json = serde_json::to_string_pretty(&backup("fp1", None))
+            .unwrap()
+            .replace('\n', "\r\n");
+        let items = parse_import_text(&format!("\u{feff}\r\n{json}\r\n")).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].signing_key_pem, SK);
+    }
+
+    #[test]
+    fn rejects_empty_backup_array() {
+        assert!(parse_import_text("[]")
+            .unwrap_err()
+            .contains("no identities"));
+    }
+
+    /// A truncated paste must say where it broke without echoing the key.
+    #[test]
+    fn truncated_backup_error_does_not_quote_the_key() {
+        let json = serde_json::to_string_pretty(&backup("fp1", None)).unwrap();
+        let cut = &json[..json.len() / 2];
+        let err = parse_import_text(cut).unwrap_err();
+        assert!(err.contains("line"));
+        assert!(!err.contains("BBBB") && !err.contains("SIGNING_KEY"));
+        // A wrong-typed field is the case where serde would quote the value.
+        let wrong = json.replace("\"label\": null", "\"label\": 7").replacen(
+            "\"fingerprint\": \"fp1\"",
+            "\"fingerprint\": 7",
+            1,
+        );
+        let err = parse_import_text(&wrong).unwrap_err();
+        assert!(!err.contains("BBBB") && !err.contains("SIGNING_KEY"));
+    }
+
+    /// The freenet.org paste still goes through the PEM path.
+    #[test]
+    fn pem_paste_still_imports() {
+        let items = parse_import_text(&format!("{CERT}\n\n{SK}")).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, None);
+    }
 }
 
+fn reset_file_input(id: &str) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(input) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(id))
+    {
+        let _ = js_sys::Reflect::set(&input, &"value".into(), &"".into());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = id;
+}
+
+/// The Import dialog. Adds what it imports to the vault itself, and closes
+/// only when every identity landed, so a partial failure stays on screen.
 #[component]
-pub fn ImportDialog(on_close: EventHandler<()>, on_import: EventHandler<GhostKeyInfo>) -> Element {
-    let mut combined_pem = use_signal(String::new);
+pub fn ImportDialog(on_close: EventHandler<()>) -> Element {
+    let mut pasted = use_signal(String::new);
+    // A picked file is parsed in place of the textarea and never copied into
+    // it: a backup holds private keys, and the picker should not put them on
+    // screen when nothing needs them to be.
+    let mut picked = use_signal(|| None::<(String, String)>);
     let mut error_msg = use_signal(|| None::<String>);
     let mut importing = use_signal(|| false);
 
     let parsed = use_memo(move || {
-        let text = combined_pem.read();
+        if let Some((_, text)) = picked.read().as_ref() {
+            return Some(parse_import_text(text));
+        }
+        let text = pasted.read();
         if text.trim().is_empty() {
             None
         } else {
-            Some(split_combined_pem(&text))
+            Some(parse_import_text(&text))
         }
     });
-    let can_import = matches!(&*parsed.read(), Some(Ok(_)));
+    let ready = match &*parsed.read() {
+        Some(Ok(items)) => Some(items.len()),
+        _ => None,
+    };
     let parse_err: Option<String> = match &*parsed.read() {
         Some(Err(e)) => Some(e.clone()),
         _ => None,
     };
+    let picked_name = picked.read().as_ref().map(|(name, _)| name.clone());
 
     let show_parse_err = parse_err.is_some();
-    crate::components::modal_a11y::use_modal_focus_and_escape("import-dialog", on_close);
+    // Closing mid-restore would cancel the identities not yet sent, so every
+    // way out is shut until the delegate has answered for all of them.
+    let close = use_callback(move |()| {
+        if !*importing.peek() {
+            on_close.call(());
+        }
+    });
+    crate::components::modal_a11y::use_modal_focus_and_escape("import-dialog", close);
 
     rsx! {
         div {
             class: "overlay",
-            onclick: move |_| on_close.call(()),
+            onclick: move |_| close.call(()),
 
             div {
                 id: "import-dialog",
@@ -282,36 +471,88 @@ pub fn ImportDialog(on_close: EventHandler<()>, on_import: EventHandler<GhostKey
                         class: "close-btn",
                         title: "Close import dialog",
                         aria_label: "Close import dialog",
-                        onclick: move |_| on_close.call(()),
+                        onclick: move |_| close.call(()),
                         span { aria_hidden: "true", "\u{00d7}" }
                     }
                 }
 
                 div { class: "dialog-body",
                     div { class: "field",
-                        label { class: "field-label", r#for: "import-pem-input", "Ghost Key (certificate + signing key)" }
-                        textarea {
-                            id: "import-pem-input",
-                            class: "pem-field",
-                            placeholder: "Paste the full Ghost Key text from freenet.org here.\nIt should contain both the -----BEGIN GHOSTKEY_CERTIFICATE_V1----- block and the -----BEGIN ED25519_SIGNING_KEY_V1----- block.",
-                            rows: 10,
-                            aria_invalid: if show_parse_err { "true" } else { "false" },
-                            aria_describedby: if show_parse_err { Some("import-pem-error") } else { None },
-                            onmounted: move |e| {
+                        label { class: "field-label", r#for: "import-file-input", "From a file" }
+                        input {
+                            id: "import-file-input",
+                            class: "file-field",
+                            r#type: "file",
+                            accept: ".json,.pem,.txt,application/json,text/plain",
+                            aria_describedby: "import-file-hint",
+                            onchange: move |e: FormEvent| {
+                                let Some(file) = e.files().into_iter().next() else {
+                                    return;
+                                };
+                                error_msg.set(None);
+                                if file.size() > MAX_IMPORT_FILE_BYTES {
+                                    picked.set(None);
+                                    error_msg.set(Some(format!("{} is too large to be a ghostkey backup.", file.name())));
+                                    reset_file_input("import-file-input");
+                                    return;
+                                }
                                 spawn(async move {
-                                    let _ = e.set_focus(true).await;
+                                    match file.read_string().await {
+                                        Ok(text) => picked.set(Some((file.name(), text))),
+                                        Err(_) => {
+                                            picked.set(None);
+                                            error_msg.set(Some(format!("Could not read {}.", file.name())));
+                                            reset_file_input("import-file-input");
+                                        }
+                                    }
                                 });
                             },
-                            value: "{combined_pem}",
-                            oninput: move |e| combined_pem.set(e.value()),
                         }
-                        if let Some(err) = parse_err.as_ref() {
-                            if !combined_pem.read().trim().is_empty() {
-                                div { id: "import-pem-error", class: "error-banner", role: "alert", "{err}" }
+                        span { id: "import-file-hint", class: "field-hint",
+                            "A vault backup (ghostkey-....json or ghostkeys-backup-....json), or the .pem file from freenet.org."
+                        }
+                    }
+
+                    if let Some(name) = picked_name {
+                        div { class: "field picked-file",
+                            span { "Using " code { class: "backup-filename", "{name}" } }
+                            button {
+                                r#type: "button",
+                                class: "action-btn",
+                                onclick: move |_| {
+                                    picked.set(None);
+                                    // Or picking the same file again fires no change.
+                                    reset_file_input("import-file-input");
+                                },
+                                "Clear"
+                            }
+                        }
+                    } else {
+                        div { class: "field",
+                            label { class: "field-label", r#for: "import-pem-input", "Or paste it" }
+                            textarea {
+                                id: "import-pem-input",
+                                class: "pem-field",
+                                placeholder: "Paste the Ghost Key text from freenet.org (both -----BEGIN ... blocks), or the backup text this vault gave you.",
+                                rows: 10,
+                                spellcheck: false,
+                                autocomplete: "off",
+                                aria_invalid: if show_parse_err { "true" } else { "false" },
+                                aria_describedby: if show_parse_err { Some("import-pem-error") } else { None },
+                                onmounted: move |e| {
+                                    spawn(async move {
+                                        let _ = e.set_focus(true).await;
+                                    });
+                                },
+                                value: "{pasted}",
+                                oninput: move |e| pasted.set(e.value()),
                             }
                         }
                     }
 
+                    if let Some(err) = parse_err.as_ref() {
+                        div { id: "import-pem-error", class: "error-banner", role: "alert", "{err}" }
+                    }
                     if let Some(err) = error_msg.read().as_ref() {
                         div { class: "error-banner", role: "alert", "{err}" }
                     }
@@ -321,68 +562,126 @@ pub fn ImportDialog(on_close: EventHandler<()>, on_import: EventHandler<GhostKey
                     button {
                         r#type: "button",
                         class: "action-btn",
-                        onclick: move |_| on_close.call(()),
+                        disabled: *importing.read(),
+                        onclick: move |_| close.call(()),
                         "Cancel"
                     }
                     button {
                         r#type: "button",
                         class: "btn-glow",
-                        disabled: !can_import || *importing.read(),
+                        disabled: ready.is_none() || *importing.read(),
                         onclick: move |_| {
-                            let (cert, sk) = match split_combined_pem(&combined_pem.read()) {
-                                Ok(pair) => pair,
-                                Err(e) => {
-                                    error_msg.set(Some(e));
-                                    return;
-                                }
+                            let Some(Ok(items)) = parsed.read().clone() else {
+                                return;
                             };
                             importing.set(true);
                             error_msg.set(None);
-
                             spawn(async move {
-                                let result = api::delegate::send_request(
-                                    GhostkeyRequest::ImportGhostKey {
-                                        certificate_pem: cert,
-                                        signing_key_pem: sk,
-                                    },
-                                ).await;
-
+                                let total = items.len();
+                                let mut failures = Vec::new();
+                                for (n, item) in items.into_iter().enumerate() {
+                                    let name = item.label.clone().unwrap_or_else(|| format!("Identity {}", n + 1));
+                                    match import_one(item).await {
+                                        Ok(info) => super::ghostkey_list::restore_ghostkey(info),
+                                        Err(e) if total == 1 => failures.push(e),
+                                        Err(e) => failures.push(format!("{name}: {e}")),
+                                    }
+                                }
                                 importing.set(false);
-
-                                match result {
-                                    Ok(GhostkeyResponse::ImportResult { fingerprint, notary_info }) => {
-                                        toast::show(format!("Ghostkey {fingerprint} imported"), ToastKind::Success);
-                                        on_import.call(GhostKeyInfo {
-                                            fingerprint,
-                                            label: None,
-                                            notary_info,
-                                            verifying_key_bytes: None,
-                                            // Optimistic placeholder, corrected by
-                                            // the delegate on the next list. False
-                                            // is the safe direction: over-warning
-                                            // costs a nudge, under-warning the key.
-                                            backed_up: false,
-                                        });
-                                    }
-                                    Ok(GhostkeyResponse::Error { message }) => {
-                                        error_msg.set(Some(message));
-                                    }
-                                    Ok(other) => {
-                                        error_msg.set(Some(format!(
-                                            "Unexpected response: {}",
-                                            crate::api::delegate::response_kind(&other)
-                                        )));
-                                    }
-                                    Err(e) => {
-                                        error_msg.set(Some(e.to_string()));
-                                    }
+                                // A re-import is how a key that lost its
+                                // signing half is repaired, so recheck.
+                                super::ghostkey_list::load_identity_presence();
+                                let imported = total - failures.len();
+                                if failures.is_empty() {
+                                    toast::show(
+                                        format!("Imported {}", identities(imported)),
+                                        ToastKind::Success,
+                                    );
+                                    on_close.call(());
+                                } else {
+                                    // Stay open: closing would hide which
+                                    // identities did not make it.
+                                    error_msg.set(Some(format!(
+                                        "Imported {} of {total}. {}",
+                                        imported,
+                                        failures.join(" ")
+                                    )));
                                 }
                             });
                         },
-                        if *importing.read() { "Importing..." } else { "Import Identity" }
+                        if *importing.read() {
+                            "Importing..."
+                        } else if let Some(n) = ready.filter(|n| *n > 1) {
+                            "Import {n} identities"
+                        } else {
+                            "Import Identity"
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+/// Hand one identity to the delegate, then restore its label.
+async fn import_one(item: ImportItem) -> Result<GhostKeyInfo, String> {
+    let result = api::delegate::send_request(GhostkeyRequest::ImportGhostKey {
+        certificate_pem: item.certificate_pem,
+        signing_key_pem: item.signing_key_pem,
+    })
+    .await;
+    match result {
+        Ok(GhostkeyResponse::ImportResult {
+            fingerprint,
+            notary_info,
+        }) => {
+            let mut label = None;
+            // A name the user has given since the backup was made wins.
+            if let Some(l) = item.label {
+                // Ask the delegate, not the page: the list may not have loaded,
+                // and a name given since the backup must not be overwritten.
+                // With no answer the name is left alone.
+                if let Ok(GhostkeyResponse::GhostKeyList { keys }) =
+                    api::delegate::send_request(GhostkeyRequest::ListGhostKeys).await
+                {
+                    let held = keys
+                        .into_iter()
+                        .find(|k| k.fingerprint == fingerprint)
+                        .and_then(|k| k.label)
+                        .filter(|held| !held.is_empty());
+                    if held.is_some() {
+                        label = held;
+                    } else {
+                        let set = api::delegate::send_request(GhostkeyRequest::SetLabel {
+                            fingerprint: fingerprint.clone(),
+                            label: l.clone(),
+                        })
+                        .await;
+                        // Show the name only if the vault kept it.
+                        if matches!(set, Ok(GhostkeyResponse::LabelSet { .. })) {
+                            label = Some(l);
+                        }
+                    }
+                }
+            }
+            Ok(GhostKeyInfo {
+                fingerprint,
+                label,
+                notary_info,
+                verifying_key_bytes: None,
+                // Optimistic placeholder, corrected by the delegate on the
+                // next list. False is the safe direction: over-warning costs
+                // a nudge, under-warning the key.
+                backed_up: false,
+            })
+        }
+        Ok(GhostkeyResponse::Error { message }) => Err(message),
+        Ok(GhostkeyResponse::PermissionDenied { .. })
+        | Ok(GhostkeyResponse::AccessDenied { .. }) => Err("Import was not allowed.".into()),
+        Ok(other) => Err(format!(
+            "Unexpected response: {}",
+            api::delegate::response_kind(&other)
+        )),
+        Err(e) => Err(e.to_string()),
     }
 }

@@ -639,13 +639,40 @@ pub async fn register_delegate() -> Result<(), String> {
     feature = "no-sync",
     feature = "example-data"
 ))]
+static STUB_IMPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(
+    not(target_family = "wasm"),
+    feature = "no-sync",
+    feature = "example-data"
+))]
 pub async fn send_request(request: GhostkeyRequest) -> Result<GhostkeyResponse, DelegateCallError> {
     match request {
         GhostkeyRequest::ListGhostKeys => Ok(GhostkeyResponse::GhostKeyList { keys: vec![] }),
-        GhostkeyRequest::ImportGhostKey { .. } => Ok(GhostkeyResponse::ImportResult {
-            fingerprint: "mock1234".to_string(),
-            notary_info: "example_import".into(),
-        }),
+        // Answered late, like a real node, so the browser checks can try to
+        // close the dialog mid-restore. A certificate naming `stub-fp:X`
+        // imports as identity X.
+        GhostkeyRequest::ImportGhostKey {
+            certificate_pem, ..
+        } => {
+            dioxus::logger::tracing::info!("stub received ImportGhostKey");
+            #[cfg(target_arch = "wasm32")]
+            gloo_timers::future::sleep(std::time::Duration::from_millis(400)).await;
+            STUB_IMPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
+            let fingerprint = certificate_pem
+                .split_once("stub-fp:")
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .unwrap_or("mock1234")
+                .to_string();
+            Ok(GhostkeyResponse::ImportResult {
+                fingerprint,
+                notary_info: "example_import".into(),
+            })
+        }
+        GhostkeyRequest::SetLabel { fingerprint, label } => {
+            dioxus::logger::tracing::info!("stub received SetLabel {fingerprint} [{label}]");
+            Ok(GhostkeyResponse::LabelSet { fingerprint, label })
+        }
         // Enough of a key to exercise the export -> confirm -> marked flow
         // offline. The PEM bodies are placeholders; nothing in this path
         // parses them, it only writes them to a file.
@@ -698,10 +725,10 @@ pub async fn send_request(request: GhostkeyRequest) -> Result<GhostkeyResponse, 
         }
         // One identity that cannot sign, so `cargo make dev` shows the warning
         // banner. Reproducing it for real would mean deliberately destroying a
-        // signing key.
+        // signing key. Any import counts as repairing it.
         GhostkeyRequest::HasIdentity => Ok(GhostkeyResponse::IdentityPresence {
             usable: 3,
-            unusable: 1,
+            unusable: usize::from(!STUB_IMPORTED.load(std::sync::atomic::Ordering::Relaxed)) as _,
         }),
         _ => Ok(GhostkeyResponse::Error {
             message: "Mock mode".into(),

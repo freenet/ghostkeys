@@ -215,6 +215,7 @@ fn copy_to_clipboard(text: &str) {
 }
 
 fn to_pem(label: &str, data: &[u8]) -> String {
+    use super::ghostkey_list::base64_encode;
     let b64 = base64_encode(data);
     // Wrap at 64 chars per line
     let wrapped: Vec<&str> = b64
@@ -226,28 +227,4 @@ fn to_pem(label: &str, data: &[u8]) -> String {
         "-----BEGIN {label}-----\n{}\n-----END {label}-----",
         wrapped.join("\n")
     )
-}
-
-fn base64_encode(data: &[u8]) -> String {
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::new();
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        result.push(CHARS[((n >> 18) & 0x3f) as usize] as char);
-        result.push(CHARS[((n >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            result.push(CHARS[((n >> 6) & 0x3f) as usize] as char);
-        } else {
-            result.push('=');
-        }
-        if chunk.len() > 2 {
-            result.push(CHARS[(n & 0x3f) as usize] as char);
-        } else {
-            result.push('=');
-        }
-    }
-    result
 }

@@ -8,6 +8,7 @@ use wasm_bindgen::JsCast;
 
 use super::ghostkey_import::ImportDialog;
 use super::ghostkey_sign::SignDialog;
+use super::toast::{self, ToastKind};
 use crate::api::delegate::DelegateCallError;
 
 /// Where a user with no identities goes to get one.
@@ -53,10 +54,40 @@ pub static GHOSTKEYS: GlobalSignal<Vec<GhostKeyInfo>> = GlobalSignal::new(|| {
 
 /// Add a ghostkey to the list, deduplicating by fingerprint.
 pub fn add_ghostkey(info: GhostKeyInfo) {
-    let mut keys = GHOSTKEYS.write();
+    merge_ghostkey(&mut GHOSTKEYS.write(), info);
+}
+
+/// An identity already listed keeps what it has.
+fn merge_ghostkey(keys: &mut Vec<GhostKeyInfo>, info: GhostKeyInfo) {
     if !keys.iter().any(|k| k.fingerprint == info.fingerprint) {
         keys.push(info);
     }
+}
+
+/// List a restored identity. `info.label` is the name the delegate holds after
+/// the restore, so it also replaces a blank one on a card already listed.
+pub(crate) fn restore_ghostkey(info: GhostKeyInfo) {
+    restore_into(&mut GHOSTKEYS.write(), info);
+}
+
+fn restore_into(keys: &mut Vec<GhostKeyInfo>, info: GhostKeyInfo) {
+    match keys.iter_mut().find(|k| k.fingerprint == info.fingerprint) {
+        Some(existing) => {
+            if info.label.is_some() {
+                existing.label = info.label;
+            }
+        }
+        None => keys.push(info),
+    }
+}
+
+/// The name the vault currently shows for this identity, if any.
+fn current_label(fingerprint: &str) -> Option<String> {
+    GHOSTKEYS
+        .peek()
+        .iter()
+        .find(|k| k.fingerprint == fingerprint)
+        .and_then(|k| k.label.clone())
 }
 
 /// File name of a single-identity backup.
@@ -132,11 +163,16 @@ fn identities_phrase(n: usize) -> String {
 const BACKUP_INSTRUCTION_PREFIX: &str = "Your browser was asked to save ";
 const BACKUP_INSTRUCTION_MIDDLE: &str = " as ";
 const BACKUP_INSTRUCTION_SUFFIX: &str =
-    ". Unless it asked you where to save it, look in your Downloads folder or your browser's downloads list (Ctrl+J on Windows). Find the file, then confirm here.";
+    ". Unless it asked you where to save it, look in your Downloads folder or your browser's downloads list (Ctrl+J on Windows). Find the file, then confirm here. No file? Your browser may have blocked it without saying so: copy the backup text instead.";
+const BACKUP_NOT_STARTED: &str =
+    "Your browser could not be asked to save a file. Copy the backup text instead.";
 
 /// Plain-text backup confirmation instructions built from the same constants as
 /// `WhereIsTheFile` so screen-reader announcements never drift from visible copy.
-fn backup_instruction_text(what: &str, filename: &str) -> String {
+fn backup_instruction_text(what: &str, filename: Option<&str>) -> String {
+    let Some(filename) = filename else {
+        return BACKUP_NOT_STARTED.to_string();
+    };
     format!(
         "{BACKUP_INSTRUCTION_PREFIX}{what}{BACKUP_INSTRUCTION_MIDDLE}{filename}{BACKUP_INSTRUCTION_SUFFIX}"
     )
@@ -200,14 +236,88 @@ fn focus_if_still_on_any_or_body(_allowed_sources: &[&str], _target_id: &str) {}
 /// file was written, and the backup marker must never be set for a backup the
 /// user does not have.
 ///
-/// The anchor is attached to the document and the object URL is revoked a
-/// minute later rather than immediately. Detached anchors and immediate revokes
-/// both download correctly in current Chromium, Firefox and WebKit, including
-/// inside the gateway's sandboxed iframe (checked 2026-12, ghostkeys#69), but
-/// they are the two known ways this idiom has failed in older engines, and
-/// keeping a few kilobytes alive for a minute costs nothing.
+/// Inside the gateway shell the download goes through the shell's download
+/// proxy (freenet-core#4067), not an `<a download>` in this frame. Firefox,
+/// LibreWolf and Safari check a download started in the app frame against
+/// the SHELL's `frame-src 'self'`, which a `blob:` URL never matches, and
+/// drop it without telling the page: the user sees nothing and no file
+/// appears (ghostkeys#73, freenet-core#6629). The shell is a top-level page at
+/// the node's real origin, so its download is not a frame load and goes
+/// through. Outside a frame (`dx serve`, the browser suite) there is no shell,
+/// and the anchor works.
 #[cfg(target_arch = "wasm32")]
 fn trigger_download(json: &str, filename: &str) -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    match shell_parent(&window) {
+        Some((parent, origin)) => {
+            let msg = js_sys::Object::new();
+            let set = |k: &str, v: wasm_bindgen::JsValue| {
+                let _ = js_sys::Reflect::set(&msg, &k.into(), &v);
+            };
+            set("__freenet_shell__", wasm_bindgen::JsValue::TRUE);
+            set("type", "download".into());
+            set("filename", filename.into());
+            set("mimeType", "application/json".into());
+            set("base64", base64_encode(json.as_bytes()).into());
+            // The shell drops a second download within 2s of the last one,
+            // silently, so a quick "Download again" would hand over nothing.
+            // Hold it back until the shell will take it.
+            let wait_ms =
+                PROXY_GAP_MS - (js_sys::Date::now() - LAST_PROXY_DOWNLOAD.get()).min(PROXY_GAP_MS);
+            LAST_PROXY_DOWNLOAD.set(js_sys::Date::now() + wait_ms.max(0.0));
+            if wait_ms <= 0.0 {
+                // Pinned to the node's origin, never "*": this message
+                // carries a private key, and only the gateway's own shell
+                // may receive it.
+                return parent.post_message(&msg, &origin).is_ok();
+            }
+            wasm_bindgen_futures::spawn_local(async move {
+                gloo_timers::future::sleep(std::time::Duration::from_millis(wait_ms as u64)).await;
+                let _ = parent.post_message(&msg, &origin);
+            });
+            true
+        }
+        None => anchor_download(&window, json, filename),
+    }
+}
+
+/// The shell's download proxy refuses a download within 2000 ms of the last;
+/// a little margin for timer slop.
+#[cfg(target_arch = "wasm32")]
+const PROXY_GAP_MS: f64 = 2200.0;
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    /// When the last proxied download was (or is scheduled to be) posted.
+    static LAST_PROXY_DOWNLOAD: std::cell::Cell<f64> = const { std::cell::Cell::new(f64::MIN) };
+}
+
+/// The shell page this app is framed in, and its origin, or `None` when the
+/// app is the top-level page.
+///
+/// The shell serves the app frame from its own origin (`frame-src 'self'`),
+/// so the shell's origin is the origin of this document's URL -- even though
+/// the sandbox makes this document's own `origin` "null".
+#[cfg(target_arch = "wasm32")]
+fn shell_parent(window: &web_sys::Window) -> Option<(web_sys::Window, String)> {
+    let parent = window.parent().ok().flatten()?;
+    if js_sys::Object::is(&parent, window) {
+        return None;
+    }
+    let href = window.location().href().ok()?;
+    let origin = web_sys::Url::new(&href).ok()?.origin();
+    (origin.starts_with("http://") || origin.starts_with("https://")).then_some((parent, origin))
+}
+
+/// A plain `<a download>` click, for when there is no shell to ask.
+///
+/// The anchor is attached and the object URL revoked a minute later rather
+/// than immediately: the two known ways this idiom has failed in older
+/// engines, and keeping a few kilobytes alive for a minute costs nothing.
+#[cfg(target_arch = "wasm32")]
+fn anchor_download(window: &web_sys::Window, json: &str, filename: &str) -> bool {
     let bag = web_sys::BlobPropertyBag::new();
     bag.set_type("application/json");
     let Ok(blob) = web_sys::Blob::new_with_str_sequence_and_options(
@@ -219,7 +329,7 @@ fn trigger_download(json: &str, filename: &str) -> bool {
     let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob) else {
         return false;
     };
-    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+    let Some(doc) = window.document() else {
         let _ = web_sys::Url::revoke_object_url(&url);
         return false;
     };
@@ -243,6 +353,32 @@ fn trigger_download(json: &str, filename: &str) -> bool {
     true
 }
 
+/// Standard base64 with padding, which the shell's `atob` expects. Encoded
+/// here rather than with `btoa`, which throws on any non-Latin-1 character
+/// and so on a label with an accent or an emoji in it.
+pub(crate) fn base64_encode(data: &[u8]) -> String {
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(chunk.get(1).copied().unwrap_or(0)) << 8)
+            | u32::from(chunk.get(2).copied().unwrap_or(0));
+        out.push(CHARS[(n >> 18) as usize & 0x3f] as char);
+        out.push(CHARS[(n >> 12) as usize & 0x3f] as char);
+        out.push(if chunk.len() > 1 {
+            CHARS[(n >> 6) as usize & 0x3f] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            CHARS[n as usize & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 /// Off wasm there is no browser to download into, so nothing is ever saved.
 /// Saying so is what stops the caller marking keys as backed up.
 #[cfg(not(target_arch = "wasm32"))]
@@ -254,7 +390,8 @@ fn trigger_download(_json: &str, _filename: &str) -> bool {
 /// the vault, clear their reminders locally, and return how many identities
 /// the delegate confirmed.
 ///
-/// Only ever called from an explicit "I found the file" click, never from a
+/// Only ever called from an explicit "I found the file" or "I saved it somewhere
+/// safe" click, never from a
 /// download: the page cannot tell whether a file reached the disk, and a
 /// marker set for a backup the user does not have would silence the one
 /// warning standing between them and a lost key.
@@ -281,6 +418,56 @@ async fn mark_backed_up(fingerprints: Vec<String>) -> usize {
     confirmed
 }
 
+/// The user says they hold a copy of one identity's backup, whether as the
+/// file or as its text. Records it, and only once the delegate has, drops the
+/// pending backup (which holds the private key) and moves on.
+fn confirm_card_backup(
+    fingerprint: String,
+    mut pending: Signal<Option<PendingBackup>>,
+    mut announcement: Signal<Option<String>>,
+) {
+    spawn(async move {
+        if mark_backed_up(vec![fingerprint.clone()]).await == 0 {
+            toast::show(
+                "Could not record the backup. The reminder stays; try again.".to_string(),
+                ToastKind::Error,
+            );
+            return;
+        }
+        pending.set(None);
+        announcement.set(Some(format!(
+            "Backup confirmed for identity {fingerprint}."
+        )));
+        // Whichever backup control was used has just left the page.
+        let used = [
+            format!("card-confirm-btn-{fingerprint}"),
+            format!("card-again-btn-{fingerprint}"),
+            format!("card-manual-backup-{fingerprint}-saved"),
+        ];
+        focus_if_still_on_any_or_body(
+            &used.each_ref().map(String::as_str),
+            &format!("sign-btn-{fingerprint}"),
+        );
+    });
+}
+
+/// The same for the "Export All" bar.
+fn confirm_export_all(fingerprints: Vec<String>) {
+    resolve_export_all();
+    focus_element_by_id("export-all-btn");
+    // Not a component-scoped spawn: the control that was clicked has just been
+    // removed from the page, and the writes must outlive it.
+    dioxus::core::spawn_forever(async move {
+        let confirmed = mark_backed_up(fingerprints).await;
+        if confirmed > 0 {
+            announce_vault_status(format!(
+                "Backup confirmed for {}.",
+                identities_phrase(confirmed)
+            ));
+        }
+    });
+}
+
 /// Download a single identity. Does NOT record it as backed up.
 ///
 /// `a.click()` returning tells us the browser accepted the download, not that
@@ -289,7 +476,7 @@ async fn mark_backed_up(fingerprints: Vec<String>) -> usize {
 /// with no backup, which is the one failure that costs the key, so the marker
 /// is set only when the user says the copy exists. `on_downloaded` fires when
 /// the browser took the file, which is when it becomes reasonable to ask.
-fn export_one(fingerprint: String, mut on_downloaded: Signal<Option<(String, String)>>) {
+fn export_one(fingerprint: String, mut on_downloaded: Signal<Option<PendingBackup>>) {
     spawn(async move {
         use super::toast::{self, ToastKind};
 
@@ -325,11 +512,15 @@ fn export_one(fingerprint: String, mut on_downloaded: Signal<Option<(String, Str
                 };
                 let json = serde_json::to_string_pretty(&exported).unwrap_or_default();
                 let filename = single_backup_filename(&fingerprint, &backup_stamp());
-                if trigger_download(&json, &filename) {
-                    on_downloaded.set(Some((fingerprint, filename)));
-                } else {
-                    toast::show("Could not save the backup file", ToastKind::Error);
-                }
+                // Kept even when the browser took the file: it can still be dropped
+                // silently (a gateway without the download proxy, ghostkeys#73), and the
+                // copy-the-text fallback needs the same bytes.
+                let filename = trigger_download(&json, &filename).then_some(filename);
+                on_downloaded.set(Some(PendingBackup {
+                    fingerprint,
+                    filename,
+                    json,
+                }));
             }
             // The user was asked to confirm and said no (or the dialog expired).
             // That is a decision, not a fault, so it must not read like one.
@@ -379,23 +570,21 @@ fn export_all(retry: bool) {
                     return;
                 }
                 let filename = all_backup_filename(&backup_stamp());
-                if trigger_download(&json, &filename) {
-                    // No success toast: the page only knows the browser was
-                    // handed the file, not that it reached the disk. The
-                    // confirmation bar says what happened and what to do.
-                    //
-                    // Replacing any earlier pending export is right: the bar
-                    // now names this file, and these are exactly the
-                    // identities it holds.
-                    *CONFIRM_EXPORT_ALL.write() = Some(PendingExportAll {
-                        fingerprints: keys.into_iter().map(|k| k.fingerprint).collect(),
-                        filename,
-                    });
-                } else {
-                    // Previously this reported success regardless, so a
-                    // failed download looked like a completed backup.
-                    toast::show("Could not save the backup file", ToastKind::Error);
-                }
+                // No success toast: the page only knows the browser was handed
+                // the file, not that it reached the disk. The confirmation bar
+                // says what happened and offers the text itself as a fallback,
+                // which is the only way out when the browser blocked the
+                // download without telling the page (ghostkeys#73).
+                //
+                // Replacing any earlier pending export is right: the bar now
+                // names this file, and these are exactly the identities it
+                // holds.
+                let filename = trigger_download(&json, &filename).then_some(filename);
+                *CONFIRM_EXPORT_ALL.write() = Some(PendingExportAll {
+                    fingerprints: keys.into_iter().map(|k| k.fingerprint).collect(),
+                    filename,
+                    json,
+                });
             }
             Ok(GhostkeyResponse::PermissionDenied { .. })
             | Ok(GhostkeyResponse::AccessDenied { .. }) => {
@@ -440,8 +629,20 @@ fn resolve_export_all() {
 struct PendingExportAll {
     /// The identities in that file, and so the ones confirming marks.
     fingerprints: Vec<String>,
-    /// The name the browser was asked to save it under.
-    filename: String,
+    /// The name the browser was asked to save it under. `None` if the browser
+    /// could not even be asked.
+    filename: Option<String>,
+    /// The backup itself, for the copy-the-text fallback. Holds private keys:
+    /// dropped as soon as the bar is resolved.
+    json: String,
+}
+
+/// A single-identity backup awaiting the user's word. See `PendingExportAll`.
+#[derive(Clone, PartialEq)]
+struct PendingBackup {
+    fingerprint: String,
+    filename: Option<String>,
+    json: String,
 }
 
 /// A validated contract instance id to offer the user a way back to, set once
@@ -514,10 +715,6 @@ pub fn VaultDialogs() -> Element {
         if *show_import {
             ImportDialog {
                 on_close: move || *SHOW_IMPORT.write() = false,
-                on_import: move |info: GhostKeyInfo| {
-                    add_ghostkey(info);
-                    *SHOW_IMPORT.write() = false;
-                },
             }
         }
 
@@ -539,7 +736,8 @@ static UNUSABLE_COUNT: GlobalSignal<usize> = GlobalSignal::new(|| 0);
 
 /// Ask the delegate whether any stored identity has lost its signing key.
 pub fn load_identity_presence() {
-    spawn(async {
+    // Not `spawn`: the Import dialog closes right after calling this.
+    spawn_forever(async {
         if let Ok(GhostkeyResponse::IdentityPresence { unusable, .. }) =
             crate::api::delegate::send_request(GhostkeyRequest::HasIdentity).await
         {
@@ -661,7 +859,7 @@ pub fn GhostKeyList() -> Element {
         .map(|pending| {
             backup_instruction_text(
                 &identities_phrase(pending.fingerprints.len()),
-                &pending.filename,
+                pending.filename.as_deref(),
             )
         })
         .unwrap_or_default();
@@ -737,35 +935,24 @@ pub fn GhostKeyList() -> Element {
                         what: identities_phrase(pending.fingerprints.len()),
                         filename: pending.filename.clone(),
                     }
-                    button {
-                        id: "export-all-confirm-btn",
-                        r#type: "button",
-                        class: "action-btn action-backup",
-                        aria_describedby: "export-all-backup-instructions",
-                        onmounted: move |_| {
-                            focus_if_still_on_any_or_body(
-                                &["export-all-btn"],
-                                "export-all-confirm-btn",
-                            );
-                        },
-                        onclick: {
-                            let fps = pending.fingerprints.clone();
-                            move |_| {
-                                let fps = fps.clone();
-                                resolve_export_all();
-                                focus_element_by_id("export-all-btn");
-                                spawn(async move {
-                                    let confirmed = mark_backed_up(fps).await;
-                                    if confirmed > 0 {
-                                        announce_vault_status(format!(
-                                            "Backup confirmed for {}.",
-                                            identities_phrase(confirmed)
-                                        ));
-                                    }
-                                });
-                            }
-                        },
-                        "I found the file"
+                    if pending.filename.is_some() {
+                        button {
+                            id: "export-all-confirm-btn",
+                            r#type: "button",
+                            class: "action-btn action-backup",
+                            aria_describedby: "export-all-backup-instructions",
+                            onmounted: move |_| {
+                                focus_if_still_on_any_or_body(
+                                    &["export-all-btn"],
+                                    "export-all-confirm-btn",
+                                );
+                            },
+                            onclick: {
+                                let fps = pending.fingerprints.clone();
+                                move |_| confirm_export_all(fps.clone())
+                            },
+                            "I found the file"
+                        }
                     }
                     button {
                         r#type: "button",
@@ -781,6 +968,20 @@ pub fn GhostKeyList() -> Element {
                             focus_element_by_id("export-all-btn");
                         },
                         "Dismiss"
+                    }
+                    // Keyed list of one: a different backup is a different control,
+                    // so nothing revealed or "Copied" carries over to it.
+                    for pending in std::iter::once(pending) {
+                    ManualBackup {
+                        key: "{text_key(&pending.json)}",
+                        id: "export-all-manual-backup".to_string(),
+                        label_suffix: " for all identities".to_string(),
+                        json: pending.json.clone(),
+                        on_saved: {
+                            let fps = pending.fingerprints.clone();
+                            move |_| confirm_export_all(fps.clone())
+                        },
+                    }
                     }
                 }
             }
@@ -855,15 +1056,229 @@ pub fn GhostKeyList() -> Element {
 /// the file reached the disk, so this never says it did: a user told only
 /// "Downloaded ... confirm you still have the file" could not find it and had
 /// no name to search for (ghostkeys#69).
+///
+/// Ends by pointing at the fallback. The browser can drop a download without
+/// telling the page (a gateway without the download proxy, ghostkeys#73), so
+/// "look harder" must never be the only advice.
 #[component]
-fn WhereIsTheFile(id: String, what: String, filename: String) -> Element {
+fn WhereIsTheFile(id: String, what: String, filename: Option<String>) -> Element {
     rsx! {
         span { id: "{id}", class: "backup-nag-text",
-            "{BACKUP_INSTRUCTION_PREFIX}{what}{BACKUP_INSTRUCTION_MIDDLE}"
-            code { class: "backup-filename", "{filename}" }
-            "{BACKUP_INSTRUCTION_SUFFIX}"
+            if let Some(filename) = filename {
+                "{BACKUP_INSTRUCTION_PREFIX}{what}{BACKUP_INSTRUCTION_MIDDLE}"
+                code { class: "backup-filename", "{filename}" }
+                "{BACKUP_INSTRUCTION_SUFFIX}"
+            } else {
+                "{BACKUP_NOT_STARTED}"
+            }
         }
     }
+}
+
+/// Identifies a backup text without putting the text itself in a key.
+fn text_key(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The backup as text, for when no file arrived.
+///
+/// The text is the backup file's exact contents, so Import accepts it either
+/// pasted or saved into a `.json` file (ghostkeys#71). It holds the private
+/// key, so it stays hidden until the user has read what it is and asked for
+/// it, and "Hide" puts it away again. `on_saved` is the user's word that they
+/// kept a copy: apart from finding the file, the only thing that may set the
+/// backed-up marker.
+#[component]
+fn ManualBackup(
+    id: String,
+    label_suffix: String,
+    json: String,
+    on_saved: EventHandler<()>,
+) -> Element {
+    let mut stage = use_signal(|| 0u8); // 0 closed, 1 warned, 2 revealed
+    let mut copied = use_signal(|| None::<bool>);
+    // Every step removes the control that was just used, so focus is handed to
+    // the control that replaces it. Never on first render.
+    let mut moved = use_signal(|| false);
+    let focus_new = move |e: MountedEvent| {
+        if *moved.peek() {
+            spawn(async move {
+                let _ = e.set_focus(true).await;
+            });
+        }
+    };
+    let mut go = move |next: u8| {
+        moved.set(true);
+        copied.set(None);
+        stage.set(next);
+    };
+    let current = *stage.read();
+    let text_id = format!("{id}-text");
+    let warning_id = format!("{id}-warning");
+    rsx! {
+        div { class: "manual-backup",
+            if current == 0 {
+                button {
+                    r#type: "button",
+                    class: "action-btn",
+                    aria_label: "Copy the backup text instead{label_suffix}",
+                    onmounted: focus_new,
+                    onclick: move |_| go(1),
+                    "Copy the backup text instead"
+                }
+            } else {
+                div { id: "{warning_id}", class: "backup-key-warning",
+                    strong { "This text is your private key." }
+                    " Anyone who sees it can use this identity, and it cannot be changed or revoked. Do not paste it into a chat, email or website. Save it in a password manager or a file you keep safe, named for example ghostkey-backup.json. To restore it, open Import and paste it or pick that file."
+                }
+                if current == 1 {
+                    div { class: "manual-backup-actions",
+                        button {
+                            r#type: "button",
+                            class: "action-btn action-backup",
+                            aria_describedby: "{warning_id}",
+                            onmounted: focus_new,
+                            onclick: move |_| go(2),
+                            "Show the backup text"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "action-btn",
+                            onclick: move |_| go(0),
+                            "Cancel"
+                        }
+                    }
+                } else {
+                    textarea {
+                        id: "{text_id}",
+                        class: "pem-field backup-text",
+                        aria_label: "Backup text{label_suffix}",
+                        aria_describedby: "{warning_id}",
+                        readonly: true,
+                        rows: 8,
+                        spellcheck: false,
+                        autocomplete: "off",
+                        onmounted: focus_new,
+                        value: "{json}",
+                    }
+                    div { class: "manual-backup-actions",
+                        button {
+                            r#type: "button",
+                            class: "action-btn",
+                            onclick: {
+                                let json = json.clone();
+                                let text_id = text_id.clone();
+                                move |_| {
+                                    // The selection copy has to happen inside
+                                    // the click itself, so it goes first.
+                                    if copy_selection(&text_id) {
+                                        copied.set(Some(true));
+                                        return;
+                                    }
+                                    let json = json.clone();
+                                    spawn(async move {
+                                        copied.set(Some(copy_to_clipboard(&json).await));
+                                    });
+                                }
+                            },
+                            "Copy"
+                        }
+                        button {
+                            id: "{id}-saved",
+                            r#type: "button",
+                            class: "action-btn action-backup",
+                            onclick: move |_| on_saved.call(()),
+                            "I saved it somewhere safe"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "action-btn",
+                            onclick: move |_| go(0),
+                            "Hide"
+                        }
+                    }
+                    span { class: "copy-status", role: "status",
+                        match *copied.read() {
+                            Some(true) => "Copied. Paste it somewhere safe now, then clear it from your clipboard by copying something else.",
+                            Some(false) => "Your browser would not copy it. Select all the text in the box and copy it yourself.",
+                            None => "",
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Select the text box and copy the selection. The vault's frame is sandboxed
+/// without clipboard permission, so `navigator.clipboard` is refused there
+/// while this still works. Reached by reflection, like `copy_to_clipboard`.
+#[cfg(target_arch = "wasm32")]
+fn copy_selection(element_id: &str) -> bool {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return false;
+    };
+    let Some(el) = doc.get_element_by_id(element_id) else {
+        return false;
+    };
+    let call = |target: &wasm_bindgen::JsValue, name: &str| {
+        js_sys::Reflect::get(target, &name.into())
+            .ok()
+            .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+    };
+    let Some(select) = call(&el, "select") else {
+        return false;
+    };
+    if select.call0(&el).is_err() {
+        return false;
+    }
+    call(&doc, "execCommand")
+        .and_then(|exec| exec.call1(&doc, &"copy".into()).ok())
+        .and_then(|ok| ok.as_bool())
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn copy_selection(_element_id: &str) -> bool {
+    false
+}
+
+/// `navigator.clipboard.writeText`, reached by reflection so the UI needs no
+/// extra `web-sys` features (the workspace manifest is a delegate-affecting
+/// path). Resolves to whether the browser reports the text copied.
+#[cfg(target_arch = "wasm32")]
+async fn copy_to_clipboard(text: &str) -> bool {
+    use wasm_bindgen::JsValue;
+    let get = |obj: &JsValue, key: &str| js_sys::Reflect::get(obj, &JsValue::from_str(key)).ok();
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let Some(clipboard) = get(&window, "navigator")
+        .and_then(|n| get(&n, "clipboard"))
+        .filter(|c| !c.is_undefined() && !c.is_null())
+    else {
+        return false;
+    };
+    let Some(write) =
+        get(&clipboard, "writeText").and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+    else {
+        return false;
+    };
+    let Ok(promise) = write.call1(&clipboard, &JsValue::from_str(text)) else {
+        return false;
+    };
+    let Ok(promise) = promise.dyn_into::<js_sys::Promise>() else {
+        return false;
+    };
+    wasm_bindgen_futures::JsFuture::from(promise).await.is_ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn copy_to_clipboard(_text: &str) -> bool {
+    false
 }
 
 /// First 10 characters of a contract id, for a link label. Contract ids are
@@ -981,6 +1396,9 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
     let delay = format!("{}ms", index * 80);
     let is_removing = REMOVING.read().contains(&info.fingerprint);
     let mut label_input = use_signal(|| info.label.clone().unwrap_or_default());
+    // A name can arrive from outside (a restore), so the box follows the list.
+    let listed_label = info.label.clone().unwrap_or_default();
+    use_effect(use_reactive!(|listed_label| label_input.set(listed_label)));
     let mut confirming_delete = use_signal(|| false);
     let mut restore_remove_focus = use_signal(|| false);
     let mut removal_attempted = use_signal(|| false);
@@ -994,20 +1412,27 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
     // flag could land on a card that was never downloaded and offer to mark it
     // backed up. Comparing against the card's own fingerprint makes that
     // impossible regardless of how the list moves.
-    // Paired with the file name the browser was asked to use, which the
-    // confirmation shows.
-    let downloaded = use_signal(|| None::<(String, String)>);
-    let downloaded_as = downloaded
+    // Carries the file name the browser was asked to use, which the
+    // confirmation shows, and the backup text for the fallback.
+    let mut downloaded = use_signal(|| None::<PendingBackup>);
+    // Confirmed elsewhere (Export All): drop this card's copy of the key.
+    let backed_up = info.backed_up;
+    use_effect(use_reactive!(|backed_up| {
+        if backed_up && downloaded.peek().is_some() {
+            downloaded.set(None);
+        }
+    }));
+    let pending = downloaded
         .read()
         .as_ref()
-        .filter(|(fp, _)| *fp == info.fingerprint)
-        .map(|(_, name)| name.clone());
+        .filter(|p| p.fingerprint == info.fingerprint)
+        .cloned();
     let card_live_text = if let Some(msg) = confirmed_announcement.read().as_ref() {
         msg.clone()
     } else if !info.backed_up {
-        downloaded_as
-            .as_deref()
-            .map(|filename| backup_instruction_text("this identity", filename))
+        pending
+            .as_ref()
+            .map(|p| backup_instruction_text("this identity", p.filename.as_deref()))
             .unwrap_or_default()
     } else {
         String::new()
@@ -1084,6 +1509,9 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                             move |_| {
                                 let fp = fp.clone();
                                 let new_label = label_input.read().clone();
+                                if new_label == current_label(&fp).unwrap_or_default() {
+                                    return;
+                                }
                                 spawn(async move {
                                     let _ = crate::api::delegate::send_request(
                                         GhostkeyRequest::SetLabel {
@@ -1103,47 +1531,33 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
 
                 if !info.backed_up {
                     div { class: "backup-nag",
-                        if let Some(filename) = downloaded_as {
+                        if let Some(pending) = pending {
                             WhereIsTheFile {
                                 id: format!("card-backup-instructions-{}", info.fingerprint),
                                 what: "this identity".to_string(),
-                                filename,
+                                filename: pending.filename.clone(),
                             }
-                            button {
-                                id: "card-confirm-btn-{info.fingerprint}",
-                                r#type: "button",
-                                class: "action-btn action-backup",
-                                aria_label: "I found the file for identity {info.fingerprint}",
-                                aria_describedby: "card-backup-instructions-{info.fingerprint}",
-                                onmounted: {
-                                    let fp = info.fingerprint.clone();
-                                    move |_| {
-                                        let src = format!("card-backup-btn-{fp}");
-                                        let dst = format!("card-confirm-btn-{fp}");
-                                        focus_if_still_on_any_or_body(&[src.as_str()], &dst);
-                                    }
-                                },
-                                onclick: {
-                                    let fp = fp_for_backup.clone();
-                                    move |_| {
-                                        let fp = fp.clone();
-                                        spawn(async move {
-                                            let confirmed = mark_backed_up(vec![fp.clone()]).await;
-                                            if confirmed > 0 {
-                                                confirmed_announcement.set(Some(format!(
-                                                    "Backup confirmed for identity {fp}."
-                                                )));
-                                                let confirm_id = format!("card-confirm-btn-{fp}");
-                                                let again_id = format!("card-again-btn-{fp}");
-                                                focus_if_still_on_any_or_body(
-                                                    &[confirm_id.as_str(), again_id.as_str()],
-                                                    &format!("sign-btn-{fp}"),
-                                                );
-                                            }
-                                        });
-                                    }
-                                },
-                                "I found the file"
+                            if pending.filename.is_some() {
+                                button {
+                                    id: "card-confirm-btn-{info.fingerprint}",
+                                    r#type: "button",
+                                    class: "action-btn action-backup",
+                                    aria_label: "I found the file for identity {info.fingerprint}",
+                                    aria_describedby: "card-backup-instructions-{info.fingerprint}",
+                                    onmounted: {
+                                        let fp = info.fingerprint.clone();
+                                        move |_| {
+                                            let src = format!("card-backup-btn-{fp}");
+                                            let dst = format!("card-confirm-btn-{fp}");
+                                            focus_if_still_on_any_or_body(&[src.as_str()], &dst);
+                                        }
+                                    },
+                                    onclick: {
+                                        let fp = fp_for_backup.clone();
+                                        move |_| confirm_card_backup(fp.clone(), downloaded, confirmed_announcement)
+                                    },
+                                    "I found the file"
+                                }
                             }
                             button {
                                 id: "card-again-btn-{info.fingerprint}",
@@ -1158,6 +1572,19 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                                     }
                                 },
                                 "Download again"
+                            }
+                            // Keyed list of one, as for Export All above.
+                            for pending in std::iter::once(pending) {
+                                ManualBackup {
+                                    key: "{text_key(&pending.json)}",
+                                    id: format!("card-manual-backup-{}", info.fingerprint),
+                                    label_suffix: format!(" for identity {}", info.fingerprint),
+                                    json: pending.json.clone(),
+                                    on_saved: {
+                                        let fp = fp_for_backup.clone();
+                                        move |_| confirm_card_backup(fp.clone(), downloaded, confirmed_announcement)
+                                    },
+                                }
                             }
                         } else {
                             span { class: "backup-nag-text",
@@ -1321,6 +1748,27 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restore_names_a_listed_identity_and_add_does_not() {
+        let key = |label: Option<&str>| GhostKeyInfo {
+            fingerprint: "fp1".into(),
+            label: label.map(Into::into),
+            notary_info: String::new(),
+            verifying_key_bytes: None,
+            backed_up: true,
+        };
+        let mut keys = vec![key(None)];
+        merge_ghostkey(&mut keys, key(Some("Old")));
+        assert_eq!(keys[0].label, None);
+        restore_into(&mut keys, key(Some("Restored")));
+        assert_eq!(keys[0].label.as_deref(), Some("Restored"));
+        restore_into(&mut keys, key(None));
+        assert_eq!(
+            (keys.len(), keys[0].label.as_deref()),
+            (1, Some("Restored"))
+        );
+    }
+
     use super::*;
 
     /// Each download is named by time so a repeat never collides with an
@@ -1351,6 +1799,18 @@ mod tests {
         assert_eq!(next_stamp(&mut last, u.clone()), format!("{u}-2"));
     }
 
+    /// The shell proxy decodes with `atob`, so this must be standard,
+    /// padded base64 of the UTF-8 bytes -- including non-ASCII labels.
+    #[test]
+    fn base64_matches_rfc4648() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode("é🔑".as_bytes()), "w6nwn5SR");
+    }
+
     #[test]
     fn identities_phrase_is_pluralised() {
         assert_eq!(identities_phrase(1), "1 identity");
@@ -1360,7 +1820,7 @@ mod tests {
 
     #[test]
     fn backup_instruction_text_uses_shared_fragments() {
-        let text = backup_instruction_text("this identity", "ghostkey-7bNq2Wft.json");
+        let text = backup_instruction_text("this identity", Some("ghostkey-7bNq2Wft.json"));
         assert!(text.starts_with(BACKUP_INSTRUCTION_PREFIX));
         assert!(text.contains("this identity as ghostkey-7bNq2Wft.json"));
         assert!(text.ends_with(BACKUP_INSTRUCTION_SUFFIX));
