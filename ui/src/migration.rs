@@ -4,7 +4,8 @@
 //! `BLAKE3(BLAKE3(wasm) || params)` -- which moves the secret namespace it
 //! reads and writes. Secrets stored under a predecessor are not deleted, only
 //! unreachable, so the vault sweeps `legacy_delegates.toml` on startup and
-//! re-imports whatever it finds.
+//! re-imports whatever it finds. Removing an identity therefore also deletes
+//! the predecessors' copies ([`delete_older_copies`]).
 //!
 //! On a hosted node this is the *only* safety net. freenet-core's own
 //! predecessor copy-forward deliberately skips user-scope secrets (the
@@ -468,6 +469,32 @@ pub async fn try_migrate(already_held: Option<Vec<String>>) {
         not(any(feature = "no-sync", feature = "example-data"))
     )))]
     let _ = already_held;
+}
+
+/// Delete `fingerprint` from every previous delegate version that holds it, so
+/// the next sweep cannot bring a removed identity back. Returns how many copies
+/// survived.
+pub async fn delete_older_copies(fingerprint: &str) -> usize {
+    #[cfg(all(
+        target_family = "wasm",
+        not(any(feature = "no-sync", feature = "example-data"))
+    ))]
+    return crate::migration_adapter::delete_from_predecessors(
+        &crate::migration_adapter::NodeChannel,
+        &crate::api::delegate::get_current_delegate_key(),
+        crate::migration_adapter::LEGACY_DELEGATES,
+        fingerprint,
+    )
+    .await;
+
+    #[cfg(not(all(
+        target_family = "wasm",
+        not(any(feature = "no-sync", feature = "example-data"))
+    )))]
+    {
+        let _ = fingerprint;
+        0
+    }
 }
 
 #[cfg(all(

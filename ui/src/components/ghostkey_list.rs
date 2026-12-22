@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+
+use dioxus::dioxus_core::spawn_forever;
 use dioxus::prelude::*;
 use ghostkey_common::{ExportedGhostKey, GhostKeyInfo, GhostkeyRequest, GhostkeyResponse};
 #[cfg(target_arch = "wasm32")]
@@ -5,6 +8,7 @@ use wasm_bindgen::JsCast;
 
 use super::ghostkey_import::ImportDialog;
 use super::ghostkey_sign::SignDialog;
+use crate::api::delegate::DelegateCallError;
 
 /// Where a user with no identities goes to get one.
 ///
@@ -544,6 +548,96 @@ pub fn load_identity_presence() {
     });
 }
 
+/// Identities whose removal has been sent to the delegate and not yet answered.
+/// Global rather than card state: the task that clears it outlives the card.
+static REMOVING: GlobalSignal<BTreeSet<String>> = GlobalSignal::new(BTreeSet::new);
+
+/// Delete an identity, dropping its card only once the delegate says it has.
+fn remove_identity(fingerprint: String) {
+    REMOVING.write().insert(fingerprint.clone());
+    // Not `spawn`: that ties the task to the card, and a task cancelled with
+    // its card never sends anything (ghostkeys#72).
+    spawn_forever(async move {
+        // Older delegate versions first: until their copies are gone the
+        // current one keeps its own, so a removal that is interrupted or fails
+        // leaves the card in place to retry.
+        let failure = if crate::migration::delete_older_copies(&fingerprint).await > 0 {
+            Some(format!(
+                "Could not remove {fingerprint}: a previous version of the vault may still hold a copy"
+            ))
+        } else {
+            let result = crate::api::delegate::send_request(GhostkeyRequest::DeleteGhostKey {
+                fingerprint: fingerprint.clone(),
+            })
+            .await;
+            removal_failure(&fingerprint, result)
+        };
+        REMOVING.write().remove(&fingerprint);
+        match failure {
+            None => {
+                let next_focus_id = focus_after_removing(&fingerprint);
+                announce_vault_status(format!("Identity {fingerprint} removed."));
+                GHOSTKEYS.write().retain(|k| k.fingerprint != fingerprint);
+                focus_if_still_on_any_or_body(
+                    &[&format!("removing-{fingerprint}")],
+                    &next_focus_id,
+                );
+                // The removed identity may be one the "can no longer sign"
+                // warning was counting.
+                load_identity_presence();
+            }
+            Some(message) => {
+                super::toast::show(message, super::toast::ToastKind::Error);
+            }
+        }
+    });
+}
+
+/// Where keyboard focus goes once `fingerprint`'s card is gone: the next card,
+/// else the previous one, else the Import button.
+fn focus_after_removing(fingerprint: &str) -> String {
+    let keys = GHOSTKEYS.peek();
+    let neighbor = keys
+        .iter()
+        .position(|k| k.fingerprint == fingerprint)
+        .and_then(|idx| {
+            keys.get(idx + 1)
+                .or_else(|| idx.checked_sub(1).and_then(|p| keys.get(p)))
+        });
+    match neighbor {
+        Some(k) => format!("sign-btn-{}", k.fingerprint),
+        None => "import-vault-btn".to_string(),
+    }
+}
+
+/// What to tell the user about the reply to a delete, or `None` if the delegate
+/// confirmed that this identity is gone.
+fn removal_failure(
+    fingerprint: &str,
+    result: Result<GhostkeyResponse, DelegateCallError>,
+) -> Option<String> {
+    match result {
+        // Replies are matched by arrival order, so check whose this is.
+        Ok(GhostkeyResponse::Deleted {
+            fingerprint: deleted,
+        }) if deleted == fingerprint => None,
+        Ok(GhostkeyResponse::PermissionDenied { .. }) => Some(format!(
+            "Could not remove {fingerprint}: the vault is not allowed to delete it"
+        )),
+        Ok(GhostkeyResponse::Error { message }) => {
+            Some(format!("Could not remove {fingerprint}: {message}"))
+        }
+        Ok(other) => Some(format!(
+            "Could not remove {fingerprint}: unexpected response {}",
+            crate::api::delegate::response_kind(&other)
+        )),
+        // A timeout does not say whether the delete happened.
+        Err(e) => Some(format!(
+            "Could not confirm removal of {fingerprint}: {e}. Reload to check."
+        )),
+    }
+}
+
 /// Load the default key from the delegate on startup.
 pub fn load_default_key() {
     spawn(async {
@@ -885,9 +979,13 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
         .as_ref()
         .is_some_and(|dk| dk == &info.fingerprint);
     let delay = format!("{}ms", index * 80);
+    let is_removing = REMOVING.read().contains(&info.fingerprint);
     let mut label_input = use_signal(|| info.label.clone().unwrap_or_default());
     let mut confirming_delete = use_signal(|| false);
     let mut restore_remove_focus = use_signal(|| false);
+    let mut removal_attempted = use_signal(|| false);
+    let remove_button_id = format!("remove-btn-{}", info.fingerprint);
+    let remove_button_focus_id = remove_button_id.clone();
     let mut confirmed_announcement = use_signal(|| None::<String>);
     // Which fingerprint the browser has taken a backup file for.
     //
@@ -1120,7 +1218,20 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                             "Set Default"
                         }
                     }
-                    if *confirming_delete.read() {
+                    if is_removing {
+                        span {
+                            id: "removing-{info.fingerprint}",
+                            class: "confirm-prompt",
+                            // Holds keyboard focus while the Yes button is gone.
+                            tabindex: "-1",
+                            onmounted: move |e| {
+                                spawn(async move {
+                                    let _ = e.set_focus(true).await;
+                                });
+                            },
+                            "Removing\u{2026}"
+                        }
+                    } else if *confirming_delete.read() {
                         span {
                             id: "delete-confirm-prompt-{info.fingerprint}",
                             class: "confirm-prompt",
@@ -1140,28 +1251,10 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                                 }
                             },
                             onclick: move |_| {
-                                let fp = fp_for_delete.clone();
-                                let next_focus_id = {
-                                    let keys = GHOSTKEYS.read();
-                                    let pos = keys.iter().position(|k| k.fingerprint == fp);
-                                    let neighbor = pos.and_then(|idx| {
-                                        keys.get(idx + 1).or_else(|| {
-                                            idx.checked_sub(1).and_then(|p| keys.get(p))
-                                        })
-                                    });
-                                    match neighbor {
-                                        Some(k) => format!("sign-btn-{}", k.fingerprint),
-                                        None => "import-vault-btn".to_string(),
-                                    }
-                                };
-                                announce_vault_status(format!("Identity {fp} removed."));
-                                GHOSTKEYS.write().retain(|k| k.fingerprint != fp);
-                                focus_element_by_id(&next_focus_id);
-                                spawn(async move {
-                                    let _ = crate::api::delegate::send_request(
-                                        GhostkeyRequest::DeleteGhostKey { fingerprint: fp },
-                                    ).await;
-                                });
+                                restore_remove_focus.set(true);
+                                removal_attempted.set(true);
+                                confirming_delete.set(false);
+                                remove_identity(fp_for_delete.clone());
                             },
                             "Yes"
                         }
@@ -1192,13 +1285,20 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                         button {
                             r#type: "button",
                             class: "action-btn action-delete",
+                            id: "{remove_button_id}",
                             aria_label: "Remove identity {info.fingerprint}",
                             onmounted: move |e| {
                                 if *restore_remove_focus.peek() {
                                     restore_remove_focus.set(false);
-                                    spawn(async move {
-                                        let _ = e.set_focus(true).await;
-                                    });
+                                    // Back from a failed removal the user may
+                                    // be elsewhere by now; leave them there.
+                                    if *removal_attempted.peek() {
+                                        focus_if_still_on_any_or_body(&[], &remove_button_focus_id);
+                                    } else {
+                                        spawn(async move {
+                                            let _ = e.set_focus(true).await;
+                                        });
+                                    }
                                 }
                             },
                             onclick: move |_| confirming_delete.set(true),
@@ -1285,5 +1385,46 @@ mod tests {
             false,
             &["card-confirm-btn-a", "card-again-btn-a"]
         ));
+    }
+
+    use ghostkey_common::SignatureRequestor;
+
+    fn deleted(fingerprint: &str) -> GhostkeyResponse {
+        GhostkeyResponse::Deleted {
+            fingerprint: fingerprint.into(),
+        }
+    }
+
+    #[test]
+    fn only_a_deleted_reply_naming_this_identity_removes_it() {
+        assert_eq!(removal_failure("abc", Ok(deleted("abc"))), None);
+        assert!(removal_failure("abc", Ok(deleted("xyz"))).is_some());
+    }
+
+    #[test]
+    fn every_other_outcome_tells_the_user_why() {
+        let requestor = SignatureRequestor::Delegate(freenet_stdlib::prelude::DelegateKey::new(
+            [0u8; 32],
+            freenet_stdlib::prelude::CodeHash::new([0u8; 32]),
+        ));
+        let denied = removal_failure(
+            "abc",
+            Ok(GhostkeyResponse::PermissionDenied {
+                fingerprint: "abc".into(),
+                requestor,
+            }),
+        );
+        assert!(denied.unwrap().contains("not allowed"));
+
+        let error = removal_failure(
+            "abc",
+            Ok(GhostkeyResponse::Error {
+                message: "disk full".into(),
+            }),
+        );
+        assert!(error.unwrap().contains("disk full"));
+
+        let timed_out = removal_failure("abc", Err(DelegateCallError::TimedOut));
+        assert!(timed_out.unwrap().contains("Reload to check"));
     }
 }
