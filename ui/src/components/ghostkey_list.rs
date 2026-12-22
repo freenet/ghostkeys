@@ -563,7 +563,7 @@ fn remove_identity(fingerprint: String) {
         // leaves the card in place to retry.
         let failure = if crate::migration::delete_older_copies(&fingerprint).await > 0 {
             Some(format!(
-                "Could not remove {fingerprint}: a previous version of the vault still holds a copy"
+                "Could not remove {fingerprint}: a previous version of the vault may still hold a copy"
             ))
         } else {
             let result = crate::api::delegate::send_request(GhostkeyRequest::DeleteGhostKey {

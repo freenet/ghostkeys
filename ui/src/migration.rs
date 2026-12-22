@@ -4,7 +4,8 @@
 //! `BLAKE3(BLAKE3(wasm) || params)` -- which moves the secret namespace it
 //! reads and writes. Secrets stored under a predecessor are not deleted, only
 //! unreachable, so the vault sweeps `legacy_delegates.toml` on startup and
-//! re-imports whatever it finds.
+//! re-imports whatever it finds. Removing an identity therefore also deletes
+//! the predecessors' copies ([`delete_older_copies`]).
 //!
 //! On a hosted node this is the *only* safety net. freenet-core's own
 //! predecessor copy-forward deliberately skips user-scope secrets (the

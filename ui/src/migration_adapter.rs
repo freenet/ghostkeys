@@ -735,6 +735,7 @@ pub(crate) async fn run_crate_migration<C: GkDelegateChannel>(
 thread_local! {
     /// Identities the user removed during this page load. A sweep still running
     /// may already have read one from a predecessor, and must not write it back.
+    /// Kept even if the removal fails: the user asked for it to go.
     static REMOVED: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
 }
 
@@ -744,12 +745,13 @@ thread_local! {
 ///
 /// Only a predecessor that lists the identity is asked to delete it: delegates
 /// from before scoped permissions raise a prompt for a key the caller holds no
-/// grant on. One that does not answer the listing, or answers it with an error,
-/// is not counted: a delegate this node does not have looks exactly like that,
-/// and counting it would block every removal. So a predecessor that is present
-/// but too slow to list keeps its copy, and a later sweep can restore it. The
-/// predecessors are asked concurrently because an absent one can cost the full
-/// probe deadline.
+/// grant on. A failed call is not counted: a delegate this node does not have
+/// times out or errors, and counting that would block every removal. So a
+/// predecessor that is present but too slow to list keeps its copy, and a later
+/// sweep can restore it. A reply of the wrong kind is counted, because only a
+/// delegate that is present can send one (replies carry no request id, so a
+/// late answer to an earlier call can land here). The predecessors are asked
+/// concurrently because an absent one can cost the full probe deadline.
 pub(crate) async fn delete_from_predecessors<C: GkDelegateChannel>(
     channel: &C,
     current: &DelegateKey,
@@ -762,15 +764,26 @@ pub(crate) async fn delete_from_predecessors<C: GkDelegateChannel>(
         .into_iter()
         .map(|entry| async move {
             let key = DelegateKey::new(entry.delegate_key, CodeHash::new(entry.code_hash));
-            let Ok(GhostkeyResponse::GhostKeyList { keys }) = channel
+            let listed = channel
                 .call(
                     &key,
                     GhostkeyRequest::ListGhostKeys,
                     LEGACY_PROBE_TIMEOUT_SECS,
                 )
-                .await
-            else {
-                return false;
+                .await;
+            let keys = match listed {
+                Ok(GhostkeyResponse::GhostKeyList { keys }) => keys,
+                Ok(other) => {
+                    warn!(
+                        "A previous delegate version answered the listing with {}",
+                        crate::api::delegate::response_kind(&other)
+                    );
+                    return true;
+                }
+                Err(e) => {
+                    info!("No listing from a previous delegate version: {e}");
+                    return false;
+                }
             };
             if !keys.iter().any(|k| k.fingerprint == fingerprint) {
                 return false;
@@ -902,6 +915,10 @@ mod tests {
     struct OlderDelegates {
         holds: std::cell::RefCell<BTreeMap<u8, BTreeSet<String>>>,
         refuses_delete: BTreeSet<u8>,
+        /// Answer the listing with another call's reply.
+        misanswers_list: BTreeSet<u8>,
+        /// Confirm the delete of some other identity.
+        misnames_delete: BTreeSet<u8>,
         deletes: std::cell::RefCell<Vec<(u8, String)>>,
         /// Fingerprints imported into the current delegate.
         imports: std::cell::RefCell<Vec<String>>,
@@ -945,6 +962,12 @@ mod tests {
                 return Err(DelegateCallError::TimedOut);
             };
             Ok(match request {
+                GhostkeyRequest::ListGhostKeys if self.misanswers_list.contains(&n) => {
+                    GhostkeyResponse::IdentityPresence {
+                        usable: held.len(),
+                        unusable: 0,
+                    }
+                }
                 GhostkeyRequest::ListGhostKeys => GhostkeyResponse::GhostKeyList {
                     keys: held
                         .into_iter()
@@ -959,7 +982,11 @@ mod tests {
                 },
                 GhostkeyRequest::DeleteGhostKey { fingerprint } => {
                     self.deletes.borrow_mut().push((n, fingerprint.clone()));
-                    if self.refuses_delete.contains(&n) {
+                    if self.misnames_delete.contains(&n) {
+                        GhostkeyResponse::Deleted {
+                            fingerprint: "someone-else".into(),
+                        }
+                    } else if self.refuses_delete.contains(&n) {
                         GhostkeyResponse::Error {
                             message: "refused".into(),
                         }
@@ -1059,6 +1086,44 @@ mod tests {
         let mut node = OlderDelegates::holding(&[(1, &["gone"]), (2, &["gone"])]);
         node.refuses_delete.insert(2);
         assert_eq!(forget(&node, "gone"), 1);
+    }
+
+    /// The delegate is evidently there, so its copy must be assumed to be too.
+    #[test]
+    fn an_older_version_that_misanswers_the_listing_is_reported() {
+        let mut node = OlderDelegates::holding(&[(1, &["gone"])]);
+        node.misanswers_list.insert(1);
+        assert_eq!(forget(&node, "gone"), 1);
+    }
+
+    #[test]
+    fn a_delete_confirmation_for_another_identity_does_not_count() {
+        let mut node = OlderDelegates::holding(&[(1, &["gone"])]);
+        node.misnames_delete.insert(1);
+        assert_eq!(forget(&node, "gone"), 1);
+    }
+
+    /// Neither the browser suite (which stubs the delegate) nor native tests
+    /// build the wiring from the Remove button to the older copies, so pin it:
+    /// without it a removed identity comes back on reload (ghostkeys#72).
+    #[test]
+    fn removal_is_wired_to_the_older_copies() {
+        let list = include_str!("components/ghostkey_list.rs");
+        let gate = list
+            .find("delete_older_copies(&fingerprint).await > 0")
+            .expect("Remove no longer checks for surviving older copies");
+        let current = list
+            .find("GhostkeyRequest::DeleteGhostKey")
+            .expect("Remove no longer deletes from the current delegate");
+        assert!(gate < current, "older copies must be deleted first");
+
+        let migration = include_str!("migration.rs");
+        let body = &migration[migration
+            .find("pub async fn delete_older_copies(")
+            .expect("delete_older_copies is gone")..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("delete_from_predecessors("));
+        assert!(body.contains("crate::migration_adapter::LEGACY_DELEGATES,"));
     }
 
     /// The default-identity carry-across is WIRED IN, gated on a pass that
