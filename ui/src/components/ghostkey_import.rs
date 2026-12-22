@@ -395,6 +395,18 @@ mod tests {
     }
 }
 
+fn reset_file_input(id: &str) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(input) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(id))
+    {
+        let _ = js_sys::Reflect::set(&input, &"value".into(), &"".into());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = id;
+}
+
 /// The Import dialog. Adds what it imports to the vault itself, and closes
 /// only when every identity landed, so a partial failure stays on screen.
 #[component]
@@ -429,12 +441,19 @@ pub fn ImportDialog(on_close: EventHandler<()>) -> Element {
     let picked_name = picked.read().as_ref().map(|(name, _)| name.clone());
 
     let show_parse_err = parse_err.is_some();
-    crate::components::modal_a11y::use_modal_focus_and_escape("import-dialog", on_close);
+    // Closing mid-restore would cancel the identities not yet sent, so every
+    // way out is shut until the delegate has answered for all of them.
+    let close = use_callback(move |()| {
+        if !*importing.peek() {
+            on_close.call(());
+        }
+    });
+    crate::components::modal_a11y::use_modal_focus_and_escape("import-dialog", close);
 
     rsx! {
         div {
             class: "overlay",
-            onclick: move |_| on_close.call(()),
+            onclick: move |_| close.call(()),
 
             div {
                 id: "import-dialog",
@@ -452,7 +471,7 @@ pub fn ImportDialog(on_close: EventHandler<()>) -> Element {
                         class: "close-btn",
                         title: "Close import dialog",
                         aria_label: "Close import dialog",
-                        onclick: move |_| on_close.call(()),
+                        onclick: move |_| close.call(()),
                         span { aria_hidden: "true", "\u{00d7}" }
                     }
                 }
@@ -498,7 +517,11 @@ pub fn ImportDialog(on_close: EventHandler<()>) -> Element {
                             button {
                                 r#type: "button",
                                 class: "action-btn",
-                                onclick: move |_| picked.set(None),
+                                onclick: move |_| {
+                                    picked.set(None);
+                                    // Or picking the same file again fires no change.
+                                    reset_file_input("import-file-input");
+                                },
                                 "Clear"
                             }
                         }
@@ -537,7 +560,8 @@ pub fn ImportDialog(on_close: EventHandler<()>) -> Element {
                     button {
                         r#type: "button",
                         class: "action-btn",
-                        onclick: move |_| on_close.call(()),
+                        disabled: *importing.read(),
+                        onclick: move |_| close.call(()),
                         "Cancel"
                     }
                     button {
@@ -553,10 +577,12 @@ pub fn ImportDialog(on_close: EventHandler<()>) -> Element {
                             spawn(async move {
                                 let total = items.len();
                                 let mut failures = Vec::new();
-                                for item in items {
+                                for (n, item) in items.into_iter().enumerate() {
+                                    let name = item.label.clone().unwrap_or_else(|| format!("Identity {}", n + 1));
                                     match import_one(item).await {
-                                        Ok(info) => super::ghostkey_list::add_ghostkey(info),
-                                        Err(e) => failures.push(e),
+                                        Ok(info) => super::ghostkey_list::restore_ghostkey(info),
+                                        Err(e) if total == 1 => failures.push(e),
+                                        Err(e) => failures.push(format!("{name}: {e}")),
                                     }
                                 }
                                 importing.set(false);
@@ -609,18 +635,31 @@ async fn import_one(item: ImportItem) -> Result<GhostKeyInfo, String> {
         }) => {
             let mut label = None;
             // A name the user has given since the backup was made wins.
-            if let Some(l) = item
-                .label
-                .filter(|_| super::ghostkey_list::current_label(&fingerprint).is_none())
-            {
-                let set = api::delegate::send_request(GhostkeyRequest::SetLabel {
-                    fingerprint: fingerprint.clone(),
-                    label: l.clone(),
-                })
-                .await;
-                // Show the name only if the vault kept it.
-                if matches!(set, Ok(GhostkeyResponse::LabelSet { .. })) {
-                    label = Some(l);
+            if let Some(l) = item.label {
+                // Ask the delegate, not the page: the list may not have loaded,
+                // and a name given since the backup must not be overwritten.
+                // With no answer the name is left alone.
+                if let Ok(GhostkeyResponse::GhostKeyList { keys }) =
+                    api::delegate::send_request(GhostkeyRequest::ListGhostKeys).await
+                {
+                    let held = keys
+                        .into_iter()
+                        .find(|k| k.fingerprint == fingerprint)
+                        .and_then(|k| k.label)
+                        .filter(|held| !held.is_empty());
+                    if held.is_some() {
+                        label = held;
+                    } else {
+                        let set = api::delegate::send_request(GhostkeyRequest::SetLabel {
+                            fingerprint: fingerprint.clone(),
+                            label: l.clone(),
+                        })
+                        .await;
+                        // Show the name only if the vault kept it.
+                        if matches!(set, Ok(GhostkeyResponse::LabelSet { .. })) {
+                            label = Some(l);
+                        }
+                    }
                 }
             }
             Ok(GhostKeyInfo {

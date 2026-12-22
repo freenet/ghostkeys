@@ -1041,6 +1041,8 @@ check('dismissing the bar takes the text off screen',
 const importBtn = page.locator('.header-actions button', { hasText: 'Import' });
 const dialog = page.locator('.dialog');
 const submit = dialog.locator('.dialog-footer button.btn-glow');
+const deadKeyWarning = page.getByText(/private key is gone|can no longer sign/i);
+check('the lost-key warning shows before the restore', (await deadKeyWarning.count()) > 0);
 await importBtn.click();
 await dialog.locator('textarea').fill(fbAllFile);
 check('a pasted full backup is recognised as 3 identities',
@@ -1064,6 +1066,66 @@ await dialog.waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
 check('importing a backup closes the dialog and says so',
   (await dialog.count()) === 0
   && /Imported 1 identity/.test(await page.locator('.toast').last().innerText().catch(() => '')));
+
+await page.waitForTimeout(600);
+check('a successful restore rechecks and clears the lost-key warning',
+  (await deadKeyWarning.count()) === 0);
+
+// --- Restore: names, interruption, stale copies ---------------------------
+const logged = (text) => consoleLines.filter((l) => l.includes(text)).length;
+const stubBackup = (fp, label) => JSON.stringify({
+  fingerprint: fp,
+  certificate_pem: `-----BEGIN GHOSTKEY CERTIFICATE-----\nstub-fp:${fp}\n-----END GHOSTKEY CERTIFICATE-----`,
+  signing_key_pem: '-----BEGIN SIGNING KEY-----\nmock\n-----END SIGNING KEY-----',
+  label, delegate_info: 'donation_amount:5',
+});
+const restore = async (text) => {
+  await importBtn.click();
+  await dialog.locator('textarea').fill(text);
+  await submit.click();
+};
+const nameBox = page.locator('.identity-card', { has: page.locator('code', { hasText: 'Hv5sRe8x' }) })
+  .locator('input[type=text]');
+check('the identity to be renamed by a restore starts unnamed', (await nameBox.inputValue()) === '');
+
+// A revealed, copied Export All must not carry over to a different export.
+await exportAllBtn.click();
+await allBar.locator('button', { hasText: 'Copy the backup text instead' }).click();
+await allBar.locator('button', { hasText: 'Show the backup text' }).click();
+await allBar.locator('button', { hasText: 'Copy' }).first().click();
+await allBar.locator('.copy-status').waitFor({ timeout: 5000 }).catch(() => {});
+
+await restore(stubBackup('Hv5sRe8x', 'Restored name'));
+await dialog.waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
+await page.waitForTimeout(300);
+check('a restored name shows on the card already listed',
+  (await nameBox.inputValue()) === 'Restored name', await nameBox.inputValue());
+await nameBox.focus();
+await nameBox.blur();
+await page.waitForTimeout(300);
+check('leaving the name box does not erase the restored name',
+  logged('stub received SetLabel Hv5sRe8x []') === 0 && (await nameBox.inputValue()) === 'Restored name');
+
+await restore(stubBackup('NewKey01', null));
+await dialog.waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
+await exportAllBtn.click();
+await page.waitForTimeout(600);
+check('a new export starts with no revealed text and no "Copied" status',
+  (await allBar.locator('textarea').count()) === 0 && (await allBar.locator('.copy-status').count()) === 0);
+await allBar.locator('button', { hasText: 'Dismiss' }).click();
+
+const before = logged('stub received ImportGhostKey');
+await restore(fbAllFile);
+await page.keyboard.press('Escape');
+await page.mouse.click(5, 5);
+await page.waitForTimeout(100);
+const cancel = dialog.locator('.dialog-footer button', { hasText: 'Cancel' });
+check('the dialog cannot be closed while identities are still being restored',
+  (await dialog.count()) === 1 && await cancel.isDisabled({ timeout: 1000 }).catch(() => false));
+await dialog.waitFor({ state: 'detached', timeout: 8000 }).catch(() => {});
+await page.waitForTimeout(1500);
+check('every identity in the backup is restored',
+  logged('stub received ImportGhostKey') - before === 3, `${logged('stub received ImportGhostKey') - before}`);
 
 // --- Downloads inside the gateway shell (ghostkeys#73) ----------------------
 // On a real node the vault is framed by the shell, whose CSP is

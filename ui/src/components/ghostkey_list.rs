@@ -8,6 +8,7 @@ use wasm_bindgen::JsCast;
 
 use super::ghostkey_import::ImportDialog;
 use super::ghostkey_sign::SignDialog;
+use super::toast::{self, ToastKind};
 use crate::api::delegate::DelegateCallError;
 
 /// Where a user with no identities goes to get one.
@@ -56,12 +57,23 @@ pub fn add_ghostkey(info: GhostKeyInfo) {
     merge_ghostkey(&mut GHOSTKEYS.write(), info);
 }
 
-/// An identity already listed keeps what it has; a name it was missing (from a
-/// restored backup) is filled in.
+/// An identity already listed keeps what it has.
 fn merge_ghostkey(keys: &mut Vec<GhostKeyInfo>, info: GhostKeyInfo) {
+    if !keys.iter().any(|k| k.fingerprint == info.fingerprint) {
+        keys.push(info);
+    }
+}
+
+/// List a restored identity. `info.label` is the name the delegate holds after
+/// the restore, so it also replaces a blank one on a card already listed.
+pub(crate) fn restore_ghostkey(info: GhostKeyInfo) {
+    restore_into(&mut GHOSTKEYS.write(), info);
+}
+
+fn restore_into(keys: &mut Vec<GhostKeyInfo>, info: GhostKeyInfo) {
     match keys.iter_mut().find(|k| k.fingerprint == info.fingerprint) {
         Some(existing) => {
-            if existing.label.is_none() {
+            if info.label.is_some() {
                 existing.label = info.label;
             }
         }
@@ -70,7 +82,7 @@ fn merge_ghostkey(keys: &mut Vec<GhostKeyInfo>, info: GhostKeyInfo) {
 }
 
 /// The name the vault currently shows for this identity, if any.
-pub(crate) fn current_label(fingerprint: &str) -> Option<String> {
+fn current_label(fingerprint: &str) -> Option<String> {
     GHOSTKEYS
         .peek()
         .iter()
@@ -252,7 +264,8 @@ fn trigger_download(json: &str, filename: &str) -> bool {
             // The shell drops a second download within 2s of the last one,
             // silently, so a quick "Download again" would hand over nothing.
             // Hold it back until the shell will take it.
-            let wait_ms = PROXY_GAP_MS - (js_sys::Date::now() - LAST_PROXY_DOWNLOAD.get());
+            let wait_ms =
+                PROXY_GAP_MS - (js_sys::Date::now() - LAST_PROXY_DOWNLOAD.get()).min(PROXY_GAP_MS);
             LAST_PROXY_DOWNLOAD.set(js_sys::Date::now() + wait_ms.max(0.0));
             if wait_ms <= 0.0 {
                 // Pinned to the node's origin, never "*": this message
@@ -377,7 +390,8 @@ fn trigger_download(_json: &str, _filename: &str) -> bool {
 /// the vault, clear their reminders locally, and return how many identities
 /// the delegate confirmed.
 ///
-/// Only ever called from an explicit "I found the file" click, never from a
+/// Only ever called from an explicit "I found the file" or "I saved it somewhere
+/// safe" click, never from a
 /// download: the page cannot tell whether a file reached the disk, and a
 /// marker set for a backup the user does not have would silence the one
 /// warning standing between them and a lost key.
@@ -414,6 +428,10 @@ fn confirm_card_backup(
 ) {
     spawn(async move {
         if mark_backed_up(vec![fingerprint.clone()]).await == 0 {
+            toast::show(
+                "Could not record the backup. The reminder stays; try again.".to_string(),
+                ToastKind::Error,
+            );
             return;
         }
         pending.set(None);
@@ -494,8 +512,8 @@ fn export_one(fingerprint: String, mut on_downloaded: Signal<Option<PendingBacku
                 };
                 let json = serde_json::to_string_pretty(&exported).unwrap_or_default();
                 let filename = single_backup_filename(&fingerprint, &backup_stamp());
-                // Kept even when the browser took the file: on today's gateway
-                // Firefox and Safari drop it silently (ghostkeys#73), and the
+                // Kept even when the browser took the file: it can still be dropped
+                // silently (a gateway without the download proxy, ghostkeys#73), and the
                 // copy-the-text fallback needs the same bytes.
                 let filename = trigger_download(&json, &filename).then_some(filename);
                 on_downloaded.set(Some(PendingBackup {
@@ -718,7 +736,8 @@ static UNUSABLE_COUNT: GlobalSignal<usize> = GlobalSignal::new(|| 0);
 
 /// Ask the delegate whether any stored identity has lost its signing key.
 pub fn load_identity_presence() {
-    spawn(async {
+    // Not `spawn`: the Import dialog closes right after calling this.
+    spawn_forever(async {
         if let Ok(GhostkeyResponse::IdentityPresence { unusable, .. }) =
             crate::api::delegate::send_request(GhostkeyRequest::HasIdentity).await
         {
@@ -950,7 +969,11 @@ pub fn GhostKeyList() -> Element {
                         },
                         "Dismiss"
                     }
+                    // Keyed list of one: a different backup is a different control,
+                    // so nothing revealed or "Copied" carries over to it.
+                    for pending in std::iter::once(pending) {
                     ManualBackup {
+                        key: "{text_key(&pending.json)}",
                         id: "export-all-manual-backup".to_string(),
                         label_suffix: " for all identities".to_string(),
                         json: pending.json.clone(),
@@ -958,6 +981,7 @@ pub fn GhostKeyList() -> Element {
                             let fps = pending.fingerprints.clone();
                             move |_| confirm_export_all(fps.clone())
                         },
+                    }
                     }
                 }
             }
@@ -1033,10 +1057,9 @@ pub fn GhostKeyList() -> Element {
 /// "Downloaded ... confirm you still have the file" could not find it and had
 /// no name to search for (ghostkeys#69).
 ///
-/// Ends by pointing at the fallback. Firefox and Safari block the download
-/// outright under the gateway's current shell CSP, and the page is not told
-/// (ghostkeys#73, freenet-core#6629), so "look harder" must never be the
-/// only advice.
+/// Ends by pointing at the fallback. The browser can drop a download without
+/// telling the page (a gateway without the download proxy, ghostkeys#73), so
+/// "look harder" must never be the only advice.
 #[component]
 fn WhereIsTheFile(id: String, what: String, filename: Option<String>) -> Element {
     rsx! {
@@ -1060,6 +1083,14 @@ fn WhereIsTheFile(id: String, what: String, filename: Option<String>) -> Element
 /// it, and "Hide" puts it away again. `on_saved` is the user's word that they
 /// kept a copy: apart from finding the file, the only thing that may set the
 /// backed-up marker.
+/// Identifies a backup text without putting the text itself in a key.
+fn text_key(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
 #[component]
 fn ManualBackup(
     id: String,
@@ -1365,6 +1396,9 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
     let delay = format!("{}ms", index * 80);
     let is_removing = REMOVING.read().contains(&info.fingerprint);
     let mut label_input = use_signal(|| info.label.clone().unwrap_or_default());
+    // A name can arrive from outside (a restore), so the box follows the list.
+    let listed_label = info.label.clone().unwrap_or_default();
+    use_effect(use_reactive!(|listed_label| label_input.set(listed_label)));
     let mut confirming_delete = use_signal(|| false);
     let mut restore_remove_focus = use_signal(|| false);
     let mut removal_attempted = use_signal(|| false);
@@ -1380,7 +1414,14 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
     // impossible regardless of how the list moves.
     // Carries the file name the browser was asked to use, which the
     // confirmation shows, and the backup text for the fallback.
-    let downloaded = use_signal(|| None::<PendingBackup>);
+    let mut downloaded = use_signal(|| None::<PendingBackup>);
+    // Confirmed elsewhere (Export All): drop this card's copy of the key.
+    let backed_up = info.backed_up;
+    use_effect(use_reactive!(|backed_up| {
+        if backed_up && downloaded.peek().is_some() {
+            downloaded.set(None);
+        }
+    }));
     let pending = downloaded
         .read()
         .as_ref()
@@ -1468,6 +1509,9 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                             move |_| {
                                 let fp = fp.clone();
                                 let new_label = label_input.read().clone();
+                                if new_label == current_label(&fp).unwrap_or_default() {
+                                    return;
+                                }
                                 spawn(async move {
                                     let _ = crate::api::delegate::send_request(
                                         GhostkeyRequest::SetLabel {
@@ -1700,6 +1744,27 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restore_names_a_listed_identity_and_add_does_not() {
+        let key = |label: Option<&str>| GhostKeyInfo {
+            fingerprint: "fp1".into(),
+            label: label.map(Into::into),
+            notary_info: String::new(),
+            verifying_key_bytes: None,
+            backed_up: true,
+        };
+        let mut keys = vec![key(None)];
+        merge_ghostkey(&mut keys, key(Some("Old")));
+        assert_eq!(keys[0].label, None);
+        restore_into(&mut keys, key(Some("Restored")));
+        assert_eq!(keys[0].label.as_deref(), Some("Restored"));
+        restore_into(&mut keys, key(None));
+        assert_eq!(
+            (keys.len(), keys[0].label.as_deref()),
+            (1, Some("Restored"))
+        );
+    }
+
     use super::*;
 
     /// Each download is named by time so a repeat never collides with an
