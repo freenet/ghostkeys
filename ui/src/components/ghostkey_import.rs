@@ -493,6 +493,7 @@ pub fn ImportDialog(on_close: EventHandler<()>) -> Element {
                                 if file.size() > MAX_IMPORT_FILE_BYTES {
                                     picked.set(None);
                                     error_msg.set(Some(format!("{} is too large to be a ghostkey backup.", file.name())));
+                                    reset_file_input("import-file-input");
                                     return;
                                 }
                                 spawn(async move {
@@ -501,6 +502,7 @@ pub fn ImportDialog(on_close: EventHandler<()>) -> Element {
                                         Err(_) => {
                                             picked.set(None);
                                             error_msg.set(Some(format!("Could not read {}.", file.name())));
+                                            reset_file_input("import-file-input");
                                         }
                                     }
                                 });

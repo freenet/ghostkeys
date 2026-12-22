@@ -1075,14 +1075,6 @@ fn WhereIsTheFile(id: String, what: String, filename: Option<String>) -> Element
     }
 }
 
-/// The backup as text, for when no file arrived.
-///
-/// The text is the backup file's exact contents, so Import accepts it either
-/// pasted or saved into a `.json` file (ghostkeys#71). It holds the private
-/// key, so it stays hidden until the user has read what it is and asked for
-/// it, and "Hide" puts it away again. `on_saved` is the user's word that they
-/// kept a copy: apart from finding the file, the only thing that may set the
-/// backed-up marker.
 /// Identifies a backup text without putting the text itself in a key.
 fn text_key(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -1091,6 +1083,14 @@ fn text_key(text: &str) -> u64 {
     hasher.finish()
 }
 
+/// The backup as text, for when no file arrived.
+///
+/// The text is the backup file's exact contents, so Import accepts it either
+/// pasted or saved into a `.json` file (ghostkeys#71). It holds the private
+/// key, so it stays hidden until the user has read what it is and asked for
+/// it, and "Hide" puts it away again. `on_saved` is the user's word that they
+/// kept a copy: apart from finding the file, the only thing that may set the
+/// backed-up marker.
 #[component]
 fn ManualBackup(
     id: String,
@@ -1573,14 +1573,18 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                                 },
                                 "Download again"
                             }
-                            ManualBackup {
-                                id: format!("card-manual-backup-{}", info.fingerprint),
-                                label_suffix: format!(" for identity {}", info.fingerprint),
-                                json: pending.json.clone(),
-                                on_saved: {
-                                    let fp = fp_for_backup.clone();
-                                    move |_| confirm_card_backup(fp.clone(), downloaded, confirmed_announcement)
-                                },
+                            // Keyed list of one, as for Export All above.
+                            for pending in std::iter::once(pending) {
+                                ManualBackup {
+                                    key: "{text_key(&pending.json)}",
+                                    id: format!("card-manual-backup-{}", info.fingerprint),
+                                    label_suffix: format!(" for identity {}", info.fingerprint),
+                                    json: pending.json.clone(),
+                                    on_saved: {
+                                        let fp = fp_for_backup.clone();
+                                        move |_| confirm_card_backup(fp.clone(), downloaded, confirmed_announcement)
+                                    },
+                                }
                             }
                         } else {
                             span { class: "backup-nag-text",
