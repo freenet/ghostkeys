@@ -162,6 +162,16 @@ impl Key {
             notary_info: "Freenet Notary".to_string(),
         }
     }
+
+    pub(crate) fn listed(&self) -> ghostkey_common::GhostKeyInfo {
+        ghostkey_common::GhostKeyInfo {
+            fingerprint: self.fp.clone(),
+            label: self.label.clone(),
+            notary_info: "Freenet Notary".to_string(),
+            verifying_key_bytes: None,
+            backed_up: false,
+        }
+    }
 }
 
 pub(crate) fn key(fp: &str, label: Option<&str>) -> Key {
@@ -243,6 +253,29 @@ impl PredecessorState {
                 message: "Unsupported request variant for this delegate version".into(),
             }),
         }
+    }
+
+    /// The reply to `GhostkeyRequest::ListGhostKeys`. A key that is listed but
+    /// not exported is one whose copy the user never answered for
+    /// (`HoldsThenSilent`); a key the vault has no grant on is not listed at
+    /// all (`HoldsThenExportsNothing`).
+    pub(crate) fn list_reply(&self) -> Result<GhostkeyResponse, DelegateCallError> {
+        let keys = match self {
+            Self::HoldsAndExports(keys)
+            | Self::TooOldButExports(keys)
+            | Self::HoldsKeysAndAStaleMigrationMarker(keys) => keys.clone(),
+            Self::HoldsThenSilent => vec![key("fpUnanswered", None)],
+            Self::RegisteredButEmpty | Self::HoldsThenExportsNothing => Vec::new(),
+            Self::NotRegistered => return Err(DelegateCallError::NotRegistered),
+            Self::Silent => return Err(DelegateCallError::TimedOut),
+            Self::AnswersWithError(m) => return Err(DelegateCallError::Failed((*m).to_string())),
+            Self::TransportFailure(m) => {
+                return Err(DelegateCallError::Transport((*m).to_string()))
+            }
+        };
+        Ok(GhostkeyResponse::GhostKeyList {
+            keys: keys.iter().map(Key::listed).collect(),
+        })
     }
 
     /// The reply to `GhostkeyRequest::ExportAllGhostKeys`.

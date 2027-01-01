@@ -85,7 +85,18 @@ struct MockNode {
     /// Fingerprints whose `ImportGhostKey` round-trip fails at TRANSPORT
     /// level (timeout / dead socket) rather than with a delegate answer.
     import_transport_fail: BTreeSet<String>,
+    /// Replies that replace the modelled one, per delegate and question.
+    scripted: Vec<(DelegateKey, Ask, Reply)>,
 }
+
+/// The two questions the sweep asks before it decides whether to export.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Ask {
+    Presence,
+    List,
+}
+
+type Reply = fn() -> Result<GhostkeyResponse, DelegateCallError>;
 
 impl MockNode {
     fn new(preds: &[Predecessor], initial: Namespace) -> Self {
@@ -104,6 +115,42 @@ impl MockNode {
             labels_set: RefCell::new(Vec::new()),
             defaults_set: RefCell::new(Vec::new()),
             import_transport_fail: BTreeSet::new(),
+            scripted: Vec::new(),
+        }
+    }
+
+    /// How many times this predecessor was asked to export. From entry 12 on,
+    /// each is a permission prompt.
+    fn exports_from(&self, pred: &Predecessor) -> usize {
+        self.export_sends
+            .borrow()
+            .get(pred.entry.delegate_key.as_slice())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// `handlers.rs::handle_list`: a key is listed on its certificate alone.
+    fn current_list(&self) -> GhostkeyResponse {
+        GhostkeyResponse::GhostKeyList {
+            keys: self
+                .ns
+                .borrow()
+                .visible()
+                .iter()
+                .map(|fp| key(fp, None).listed())
+                .collect(),
+        }
+    }
+
+    /// `handlers.rs::handle_has_identity`: a certificate without its signing
+    /// key counts as unusable.
+    fn current_presence(&self) -> GhostkeyResponse {
+        let ns = self.ns.borrow();
+        let visible = ns.visible();
+        let usable = visible.intersection(&ns.complete_pairs()).count();
+        GhostkeyResponse::IdentityPresence {
+            usable,
+            unusable: visible.len() - usable,
         }
     }
 
@@ -167,8 +214,23 @@ impl GkDelegateChannel for MockNode {
         request: GhostkeyRequest,
         _timeout_secs: u64,
     ) -> Result<GhostkeyResponse, DelegateCallError> {
+        let ask = match &request {
+            GhostkeyRequest::HasIdentity => Some(Ask::Presence),
+            GhostkeyRequest::ListGhostKeys => Some(Ask::List),
+            _ => None,
+        };
+        if let Some((_, _, reply)) = self
+            .scripted
+            .iter()
+            .find(|(key, a, _)| key == target && Some(*a) == ask)
+        {
+            return reply();
+        }
+
         if *target == self.current {
             return match request {
+                GhostkeyRequest::ListGhostKeys => Ok(self.current_list()),
+                GhostkeyRequest::HasIdentity => Ok(self.current_presence()),
                 GhostkeyRequest::ImportGhostKey {
                     certificate_pem,
                     signing_key_pem,
@@ -201,6 +263,7 @@ impl GkDelegateChannel for MockNode {
         };
         match request {
             GhostkeyRequest::HasIdentity => state.presence_reply(),
+            GhostkeyRequest::ListGhostKeys => state.list_reply(),
             GhostkeyRequest::ExportAllGhostKeys => {
                 *self.export_sends.borrow_mut().entry(bytes).or_insert(0) += 1;
                 state.export_reply()
@@ -405,10 +468,9 @@ fn every_recorded_scenario_matches_through_the_real_adapter() {
 // ===========================================================================
 
 /// An empty predecessor is skipped WITHOUT `ExportAllGhostKeys`: delegates
-/// from entry 12 onward raise a private-key confirmation dialog on export
-/// (and old delegates may prompt unconditionally), so exporting from the
-/// eleven-ish empty legacy entries would put unexplained dialogs in front of
-/// the user on every vault open.
+/// from entry 12 onward raise a private-key confirmation dialog on export,
+/// so exporting from the eleven-ish empty legacy entries would put unexplained
+/// dialogs in front of the user on every vault open.
 #[test]
 fn an_empty_predecessor_is_never_asked_for_keys() {
     let preds = predecessors(vec![PredecessorState::RegisteredButEmpty]);
@@ -441,6 +503,177 @@ fn a_silent_predecessor_is_never_asked_for_keys() {
     );
     assert_eq!(run.outcome.undetermined, 1);
     assert_eq!(run.outcome.not_registered, 1);
+}
+
+/// The vault as it stands once every key is across: the current delegate holds
+/// what the predecessor holds.
+fn all_across() -> (Vec<Predecessor>, MockNode) {
+    let keys = vec![key("fpA", None), key("fpB", None)];
+    let preds = predecessors(vec![PredecessorState::HoldsAndExports(keys.clone())]);
+    let node = MockNode::new(&preds, Namespace::with_keys(&keys));
+    (preds, node)
+}
+
+fn held(node: &MockNode) -> Option<Vec<String>> {
+    Some(node.ns.borrow().visible().into_iter().collect())
+}
+
+/// The bug: every visit asked the user to approve a copy of keys the vault
+/// already had, which teaches them to approve the one request they should be
+/// careful with.
+#[test]
+fn a_key_the_vault_can_use_is_never_asked_for_again() {
+    let (preds, node) = all_across();
+    for visit in 1..=3 {
+        let run = run_adapter(&node, &preds, held(&node));
+        assert_eq!(node.exports_from(&preds[0]), 0, "visit {visit} prompted");
+        assert!(
+            run.outcome.is_conclusive(),
+            "visit {visit}: nothing is left"
+        );
+        assert_eq!(run.outcome.recovered, 0);
+    }
+}
+
+/// The first visit after an update prompts once, and the next not at all.
+#[test]
+fn a_recovered_key_is_asked_for_once() {
+    let preds = predecessors(vec![
+        PredecessorState::HoldsAndExports(vec![key("fpA", None)]),
+        PredecessorState::HoldsAndExports(vec![key("fpA", None)]),
+    ]);
+    let node = MockNode::new(&preds, Namespace::default());
+    assert_eq!(run_adapter(&node, &preds, held(&node)).outcome.recovered, 1);
+    run_adapter(&node, &preds, held(&node));
+    assert_eq!(node.exports_from(&preds[1]), 1, "the newest copy, once");
+    assert_eq!(node.exports_from(&preds[0]), 0, "the newer copy was enough");
+}
+
+/// A key whose signing half is lost is listed like a healthy one, and only the
+/// export can repair it.
+#[test]
+fn a_half_lost_key_is_still_asked_for_and_healed() {
+    let preds = predecessors(vec![PredecessorState::HoldsAndExports(vec![key(
+        "fpHalf", None,
+    )])]);
+    let node = MockNode::new(&preds, Namespace::with_cert_only("fpHalf"));
+    run_adapter(&node, &preds, held(&node));
+    assert_eq!(node.exports_from(&preds[0]), 1);
+    assert!(node.ns.borrow().complete_pairs().contains("fpHalf"));
+
+    run_adapter(&node, &preds, held(&node));
+    assert_eq!(
+        node.exports_from(&preds[0]),
+        1,
+        "healed, so not asked again"
+    );
+}
+
+/// One key the vault has never seen is enough to ask, however many it holds.
+#[test]
+fn an_unknown_key_beside_a_held_one_is_still_asked_for() {
+    let preds = predecessors(vec![PredecessorState::HoldsAndExports(vec![
+        key("fpHeld", None),
+        key("fpNew", None),
+    ])]);
+    let node = MockNode::new(&preds, Namespace::with_keys(&[key("fpHeld", None)]));
+    let run = run_adapter(&node, &preds, held(&node));
+    assert_eq!(node.exports_from(&preds[0]), 1);
+    assert_eq!(run.outcome.recovered, 1);
+    assert!(node.ns.borrow().complete_pairs().contains("fpNew"));
+}
+
+/// Only a full set of answers may skip the export. Silence, an error, a reply
+/// of the wrong kind and a list that hides what the delegate says it holds all
+/// leave open that a key is missing, so each of them still asks.
+#[test]
+fn an_unclear_answer_never_skips_the_export() {
+    let silent: Reply = || Err(DelegateCallError::TimedOut);
+    let failed: Reply = || Err(DelegateCallError::Failed("missing secret".into()));
+    let wrong: Reply = || {
+        Ok(GhostkeyResponse::Error {
+            message: "unsupported".into(),
+        })
+    };
+    let empty_list: Reply = || Ok(GhostkeyResponse::GhostKeyList { keys: Vec::new() });
+    let one_broken: Reply = || {
+        Ok(GhostkeyResponse::IdentityPresence {
+            usable: 1,
+            unusable: 1,
+        })
+    };
+    // As many usable as are listed, but one of them is a key that the vault has
+    // no grant on, so a listed one is the broken one.
+    let hidden_usable: Reply = || {
+        Ok(GhostkeyResponse::IdentityPresence {
+            usable: 2,
+            unusable: 1,
+        })
+    };
+    // Two keys listed a moment ago, one counted now: one has gone.
+    let one_gone: Reply = || {
+        Ok(GhostkeyResponse::IdentityPresence {
+            usable: 1,
+            unusable: 0,
+        })
+    };
+
+    let (preds, _) = all_across();
+    let old = DelegateKey::new(
+        preds[0].entry.delegate_key,
+        CodeHash::new(preds[0].entry.code_hash),
+    );
+    let current = current_key();
+    for (name, target, ask, reply) in [
+        ("old list silent", &old, Ask::List, silent),
+        ("old list failed", &old, Ask::List, failed),
+        ("old list wrong kind", &old, Ask::List, wrong),
+        ("old list empty", &old, Ask::List, empty_list),
+        ("current list silent", &current, Ask::List, silent),
+        ("current list failed", &current, Ask::List, failed),
+        ("current list wrong kind", &current, Ask::List, wrong),
+        ("current list empty", &current, Ask::List, empty_list),
+        ("current presence silent", &current, Ask::Presence, silent),
+        ("current presence failed", &current, Ask::Presence, failed),
+        (
+            "current presence wrong kind",
+            &current,
+            Ask::Presence,
+            wrong,
+        ),
+        ("current key broken", &current, Ask::Presence, one_broken),
+        (
+            "current key broken, hidden one usable",
+            &current,
+            Ask::Presence,
+            hidden_usable,
+        ),
+        ("current key gone", &current, Ask::Presence, one_gone),
+    ] {
+        let (preds, mut node) = all_across();
+        node.scripted.push((target.clone(), ask, reply));
+        run_adapter(&node, &preds, held(&node));
+        assert_eq!(node.exports_from(&preds[0]), 1, "{name}: must still ask");
+    }
+}
+
+/// An identity removed during this page load is not worth a prompt: the import
+/// would be declined anyway.
+#[test]
+fn a_removed_key_is_not_asked_for() {
+    let preds = predecessors(vec![PredecessorState::HoldsAndExports(vec![key(
+        "fpRemoved",
+        None,
+    )])]);
+    let node = MockNode::new(&preds, Namespace::default());
+    block_on(crate::migration_adapter::delete_from_predecessors(
+        &node,
+        &current_key(),
+        &MockNode::table(&preds),
+        "fpRemoved",
+    ));
+    run_adapter(&node, &preds, held(&node));
+    assert_eq!(node.exports_from(&preds[0]), 0);
 }
 
 // ===========================================================================
@@ -530,7 +763,7 @@ fn a_durable_marker_would_seal_the_late_data_away() {
 
     let node = MockNode::new(&empty, Namespace::default());
     let mut writer = GkSuccessorIo::new(&node, current_key(), Some(vec![]), |_| {});
-    let mut reader = GkPredecessorIo::new(&node);
+    let mut reader = GkPredecessorIo::new(&node, current_key());
     block_on(migrate_delegate_secrets(
         &mut writer,
         &mut reader,
@@ -545,7 +778,7 @@ fn a_durable_marker_would_seal_the_late_data_away() {
         entry_key,
         PredecessorState::TooOldButExports(vec![key("fpLate", None)]),
     );
-    let mut reader2 = GkPredecessorIo::new(&node);
+    let mut reader2 = GkPredecessorIo::new(&node, current_key());
     let report = block_on(migrate_delegate_secrets(
         &mut writer,
         &mut reader2,
@@ -815,6 +1048,69 @@ fn the_default_identity_is_carried_with_containment() {
     );
 }
 
+/// A newer predecessor that did not have to be asked still decides the default
+/// for its keys. Otherwise an older one, asked because it holds one key more,
+/// would bring back a default the user has since moved on from.
+#[test]
+fn a_predecessor_that_was_not_asked_keeps_its_say_in_the_default() {
+    let across = [key("fpOld", None), key("fpChosen", None)];
+    let preds = predecessors(vec![
+        PredecessorState::HoldsAndExports(vec![key("fpOld", None), key("fpLate", None)]),
+        PredecessorState::HoldsAndExports(across.to_vec()),
+    ]);
+    let mut node = MockNode::new(&preds, Namespace::with_keys(&across));
+    for (pred, default) in preds.iter().zip(["fpOld", "fpChosen"]) {
+        node.pred_defaults
+            .insert(pred.entry.delegate_key.to_vec(), Some(default.into()));
+    }
+    let run = run_adapter(&node, &preds, held(&node));
+
+    assert_eq!(run.outcome.recovered, 1, "fpLate");
+    assert_eq!(
+        node.defaults_set.borrow().as_slice(),
+        &["fpChosen".to_string()]
+    );
+    assert_eq!(
+        *node.import_sends.borrow(),
+        1,
+        "the older copy of fpOld is not written over the one in use"
+    );
+}
+
+/// On a first visit the older predecessor is not asked, because the newer one
+/// has just supplied its key. Its outdated default must not win for that.
+#[test]
+fn the_newest_source_of_a_key_decides_the_default_on_a_first_visit() {
+    let preds = predecessors(vec![
+        PredecessorState::HoldsAndExports(vec![key("fpOld", None)]),
+        PredecessorState::HoldsAndExports(vec![key("fpOld", None), key("fpChosen", None)]),
+    ]);
+    let mut node = MockNode::new(&preds, Namespace::default());
+    for (pred, default) in preds.iter().zip(["fpOld", "fpChosen"]) {
+        node.pred_defaults
+            .insert(pred.entry.delegate_key.to_vec(), Some(default.into()));
+    }
+    run_adapter(&node, &preds, held(&node));
+
+    assert_eq!(node.exports_from(&preds[0]), 0);
+    assert_eq!(
+        node.defaults_set.borrow().as_slice(),
+        &["fpChosen".to_string()]
+    );
+}
+
+/// The startup is wasm-only, so pin the wiring: with the listing failed and
+/// every predecessor skipped, only a second listing fills the page.
+#[test]
+fn a_failed_startup_listing_is_tried_again_after_the_sweep() {
+    let main = include_str!("main.rs");
+    let sweep = main.find("migration::try_migrate(held)").expect("sweep");
+    let retry = main
+        .find("if !listed {\n                load_ghostkeys().await;")
+        .expect("a failed listing is not tried again");
+    assert!(sweep < retry);
+}
+
 /// The adapter's probe mapping, pinned per reply kind. `probe_executable`
 /// and `fetch_secrets` are LAYERED defences (the crate never fetches after a
 /// false probe, and the fetch re-derives the decision from the cached
@@ -846,7 +1142,7 @@ fn the_probe_answers_false_for_every_no_answer_verdict() {
     for (state, expected) in cases {
         let preds = predecessors(vec![state.clone()]);
         let node = MockNode::new(&preds, Namespace::default());
-        let mut reader = GkPredecessorIo::new(&node);
+        let mut reader = GkPredecessorIo::new(&node, current_key());
         let target = DelegateKey::new(
             preds[0].entry.delegate_key,
             CodeHash::new(preds[0].entry.code_hash),

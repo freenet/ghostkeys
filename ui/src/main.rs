@@ -95,6 +95,14 @@ fn App() -> Element {
             let outcome = migration::try_migrate(held).await;
             vault_move::sweep_ended(imported, listed, outcome.as_ref());
 
+            // The sweep does not fetch keys the vault already has, so it does
+            // not put them on the page either. Without a second try, a listing
+            // that failed at startup would leave someone who owns identities
+            // looking at an empty vault.
+            if !listed {
+                load_ghostkeys().await;
+            }
+
             // Re-check after the import and the sweep: both can add keys, the
             // sweep can carry over the user's default, and a half-lost identity
             // recovered from a legacy delegate changes the count.
