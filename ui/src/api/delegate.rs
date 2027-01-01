@@ -655,14 +655,19 @@ pub async fn send_request(request: GhostkeyRequest) -> Result<GhostkeyResponse, 
         }),
         // Answered late, like a real node, so the browser checks can try to
         // close the dialog mid-restore. A certificate naming `stub-fp:X`
-        // imports as identity X, and one that also says `stub-lost` is reported
-        // as imported without being kept.
+        // imports as identity X. One that also says `stub-lost` is reported as
+        // imported without being kept, and `stub-refused` is an error.
         GhostkeyRequest::ImportGhostKey {
             certificate_pem, ..
         } => {
             dioxus::logger::tracing::info!("stub received ImportGhostKey");
             #[cfg(target_arch = "wasm32")]
             gloo_timers::future::sleep(std::time::Duration::from_millis(400)).await;
+            if certificate_pem.contains("stub-refused") {
+                return Ok(GhostkeyResponse::Error {
+                    message: "stub could not store the signing key".into(),
+                });
+            }
             let fingerprint = certificate_pem
                 .split_once("stub-fp:")
                 .and_then(|(_, rest)| rest.split_whitespace().next())
@@ -742,7 +747,7 @@ pub async fn send_request(request: GhostkeyRequest) -> Result<GhostkeyResponse, 
         }
         // One identity that cannot sign, so `cargo make dev` shows the warning
         // banner. Reproducing it for real would mean deliberately destroying a
-        // signing key. Any import counts as repairing it.
+        // signing key. Any import that is kept counts as repairing it.
         GhostkeyRequest::HasIdentity => Ok(GhostkeyResponse::IdentityPresence {
             usable: 3,
             unusable: usize::from(STUB_IMPORTED.lock().unwrap().is_empty()) as _,

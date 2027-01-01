@@ -1154,6 +1154,11 @@ const lost = await openPurchaseLink('Bought02', 'stub-lost');
 check('a purchase link whose key is not stored stays in the address, with a warning',
   lost.hash.startsWith('#import=') && lost.errors === 1 && /reload/.test(lost.toast)
     && lost.cards === 0 && lost.wayBack === 0, JSON.stringify(lost));
+const refused = await openPurchaseLink('Bought03', 'stub-refused');
+check('a failed import says why, and that the key is still in the address',
+  refused.hash.startsWith('#import=') && refused.errors === 1
+    && /could not store the signing key/.test(refused.toast) && /still in this page's address/.test(refused.toast)
+    && refused.cards === 0 && refused.wayBack === 0, JSON.stringify(refused));
 
 // --- Downloads inside the gateway shell (ghostkeys#73) ----------------------
 // On a real node the vault is framed by the shell, whose CSP is

@@ -285,6 +285,18 @@ pub fn warn_not_imported() {
     );
 }
 
+/// Say what went wrong with an import, and that closing this tab may lose the
+/// key.
+fn warn_still_in_address(problem: &str) {
+    toast::show(
+        format!(
+            "{problem}. Keep this tab open and reload to try again -- your key is \
+             still in this page's address."
+        ),
+        ToastKind::Error,
+    );
+}
+
 /// Hand a parsed payload to the delegate. Returns whether the key landed: until
 /// it has, the only copy is in this page's address.
 pub async fn import(pending: PendingImport) -> bool {
@@ -311,14 +323,10 @@ pub async fn import(pending: PendingImport) -> bool {
             let listed = api::delegate::send_request(GhostkeyRequest::ListGhostKeys).await;
             let Some(stored) = find_listed(listed, &fingerprint) else {
                 error!("Auto-import: {fingerprint} was reported as imported but is not confirmed");
-                toast::show(
-                    format!(
-                        "Your ghostkey {fingerprint} may NOT have been saved: the vault \
-                         could not confirm that it is stored. Keep this tab open and \
-                         reload to try again -- your key is still in this page's address."
-                    ),
-                    ToastKind::Error,
-                );
+                warn_still_in_address(&format!(
+                    "Your ghostkey {fingerprint} may NOT have been saved: the vault \
+                     could not confirm that it is stored"
+                ));
                 return false;
             };
             info!("Auto-imported ghostkey: {fingerprint}");
@@ -338,18 +346,18 @@ pub async fn import(pending: PendingImport) -> bool {
         }
         Ok(GhostkeyResponse::Error { message }) => {
             error!("Auto-import failed: {message}");
-            toast::show(format!("Import failed: {message}"), ToastKind::Error);
+            warn_still_in_address(&format!("Import failed: {message}"));
         }
         Ok(other) => {
             error!(
                 "Auto-import: unexpected response: {}",
                 api::delegate::response_kind(&other)
             );
-            toast::show("Import failed: unexpected response", ToastKind::Error);
+            warn_still_in_address("Import failed: unexpected response");
         }
         Err(e) => {
             error!("Auto-import request failed: {e}");
-            toast::show(format!("Import failed: {e}"), ToastKind::Error);
+            warn_still_in_address(&format!("Import failed: {e}"));
         }
     }
     false
