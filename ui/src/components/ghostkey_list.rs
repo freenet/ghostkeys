@@ -734,8 +734,15 @@ pub fn VaultDialogs() -> Element {
 /// delegate directly is the only way the vault can tell.
 static UNUSABLE_COUNT: GlobalSignal<usize> = GlobalSignal::new(|| 0);
 
+/// Ask the delegate again for what it works out from the whole set of
+/// identities. Call after anything that adds, repairs or removes one.
+pub fn refresh_vault_facts() {
+    load_default_key();
+    load_identity_presence();
+}
+
 /// Ask the delegate whether any stored identity has lost its signing key.
-pub fn load_identity_presence() {
+fn load_identity_presence() {
     // Not `spawn`: the Import dialog closes right after calling this.
     spawn_forever(async {
         if let Ok(GhostkeyResponse::IdentityPresence { unusable, .. }) =
@@ -780,9 +787,9 @@ fn remove_identity(fingerprint: String) {
                     &[&format!("removing-{fingerprint}")],
                     &next_focus_id,
                 );
-                // The removed identity may be one the "can no longer sign"
-                // warning was counting.
-                load_identity_presence();
+                // The removed identity may have been the default, or one the
+                // "can no longer sign" warning was counting.
+                refresh_vault_facts();
             }
             Some(message) => {
                 super::toast::show(message, super::toast::ToastKind::Error);
@@ -836,16 +843,76 @@ fn removal_failure(
     }
 }
 
-/// Load the default key from the delegate on startup.
-pub fn load_default_key() {
-    spawn(async {
-        if let Ok(GhostkeyResponse::DefaultKeyResult {
-            fingerprint: Some(fp),
-        }) = crate::api::delegate::send_request(GhostkeyRequest::GetDefaultKey).await
-        {
-            *DEFAULT_KEY.write() = Some(fp);
+/// Ask the delegate which identity is the default. It picks one itself when
+/// the user has not, so the answer changes as identities come and go.
+fn load_default_key() {
+    // Not `spawn`, for the same reason as `load_identity_presence`.
+    spawn_forever(async {
+        let result = crate::api::delegate::send_request(GhostkeyRequest::GetDefaultKey).await;
+        if let Some(default) = reported_default(result) {
+            *DEFAULT_KEY.write() = default;
         }
     });
+}
+
+/// The default the delegate reported, where `Some(None)` is "there is none".
+/// `None` if it did not say, which is no reason to change what is shown.
+fn reported_default(result: Result<GhostkeyResponse, DelegateCallError>) -> Option<Option<String>> {
+    match result {
+        Ok(GhostkeyResponse::DefaultKeyResult { fingerprint }) => Some(fingerprint),
+        _ => None,
+    }
+}
+
+/// Make an identity the default, showing it as such only once the delegate
+/// says it is.
+fn set_default_identity(fingerprint: String) {
+    // Not `spawn`: a task cancelled with its card could not report a failure.
+    spawn_forever(async move {
+        let result = crate::api::delegate::send_request(GhostkeyRequest::SetDefaultKey {
+            fingerprint: fingerprint.clone(),
+        })
+        .await;
+        if let Some(message) = set_default_failure(&fingerprint, result) {
+            toast::show(message, ToastKind::Error);
+            return;
+        }
+        *DEFAULT_KEY.write() = Some(fingerprint.clone());
+        announce_vault_status(format!("Identity {fingerprint} set as default."));
+        focus_if_still_on_any_or_body(
+            &[&format!("set-default-btn-{fingerprint}")],
+            &format!("sign-btn-{fingerprint}"),
+        );
+    });
+}
+
+/// What to tell the user about the reply to Set Default, or `None` if the
+/// delegate confirmed that this identity is now the default.
+fn set_default_failure(
+    fingerprint: &str,
+    result: Result<GhostkeyResponse, DelegateCallError>,
+) -> Option<String> {
+    match result {
+        // Replies are matched by arrival order, so check whose this is.
+        Ok(GhostkeyResponse::DefaultKeySet { fingerprint: set }) if set == fingerprint => None,
+        Ok(GhostkeyResponse::PermissionDenied { .. }) => Some(format!(
+            "Could not make {fingerprint} the default: the vault is not allowed to sign with it"
+        )),
+        Ok(GhostkeyResponse::KeyNotFound { .. }) => Some(format!(
+            "Could not make {fingerprint} the default: the vault no longer holds it"
+        )),
+        Ok(GhostkeyResponse::Error { message }) => Some(format!(
+            "Could not make {fingerprint} the default: {message}"
+        )),
+        Ok(other) => Some(format!(
+            "Could not make {fingerprint} the default: unexpected response {}",
+            crate::api::delegate::response_kind(&other)
+        )),
+        // A timeout does not say whether the default changed.
+        Err(e) => Some(format!(
+            "Could not confirm {fingerprint} as the default: {e}. Reload to check."
+        )),
+    }
 }
 
 #[component]
@@ -1628,22 +1695,7 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                             aria_label: "Set Default for identity {info.fingerprint}",
                             onclick: {
                                 let fp = fp_for_default.clone();
-                                move |_| {
-                                    let fp = fp.clone();
-                                    spawn(async move {
-                                        let _ = crate::api::delegate::send_request(
-                                            GhostkeyRequest::SetDefaultKey { fingerprint: fp.clone() },
-                                        ).await;
-                                        *DEFAULT_KEY.write() = Some(fp.clone());
-                                        announce_vault_status(format!(
-                                            "Identity {fp} set as default."
-                                        ));
-                                        focus_if_still_on_any_or_body(
-                                            &[&format!("set-default-btn-{fp}")],
-                                            &format!("sign-btn-{fp}"),
-                                        );
-                                    });
-                                }
+                                move |_| set_default_identity(fp.clone())
                             },
                             "Set Default"
                         }
@@ -1868,19 +1920,59 @@ mod tests {
         assert!(removal_failure("abc", Ok(deleted("xyz"))).is_some());
     }
 
+    fn denied(fingerprint: &str) -> GhostkeyResponse {
+        GhostkeyResponse::PermissionDenied {
+            fingerprint: fingerprint.into(),
+            requestor: SignatureRequestor::Delegate(freenet_stdlib::prelude::DelegateKey::new(
+                [0u8; 32],
+                freenet_stdlib::prelude::CodeHash::new([0u8; 32]),
+            )),
+        }
+    }
+
+    #[test]
+    fn only_a_default_set_reply_naming_this_identity_makes_it_the_default() {
+        let set = |fp: &str| {
+            Ok(GhostkeyResponse::DefaultKeySet {
+                fingerprint: fp.into(),
+            })
+        };
+        assert_eq!(set_default_failure("abc", set("abc")), None);
+        assert!(set_default_failure("abc", set("xyz")).is_some());
+    }
+
+    #[test]
+    fn every_other_set_default_outcome_tells_the_user_why() {
+        let why = |result| set_default_failure("abc", result).unwrap();
+        assert!(why(Ok(denied("abc"))).contains("not allowed"));
+        assert!(why(Ok(GhostkeyResponse::KeyNotFound {
+            fingerprint: "abc".into(),
+        }))
+        .contains("no longer holds it"));
+        assert!(why(Ok(GhostkeyResponse::Error {
+            message: "disk full".into(),
+        }))
+        .contains("disk full"));
+        assert!(why(Ok(deleted("abc"))).contains("unexpected response Deleted"));
+        assert!(why(Err(DelegateCallError::TimedOut)).contains("Reload to check"));
+    }
+
+    #[test]
+    fn the_default_is_cleared_when_there_is_none_and_kept_when_unknown() {
+        let reported = |fingerprint: Option<&str>| {
+            reported_default(Ok(GhostkeyResponse::DefaultKeyResult {
+                fingerprint: fingerprint.map(Into::into),
+            }))
+        };
+        assert_eq!(reported(Some("abc")), Some(Some("abc".into())));
+        assert_eq!(reported(None), Some(None));
+        assert_eq!(reported_default(Err(DelegateCallError::TimedOut)), None);
+        assert_eq!(reported_default(Ok(deleted("abc"))), None);
+    }
+
     #[test]
     fn every_other_outcome_tells_the_user_why() {
-        let requestor = SignatureRequestor::Delegate(freenet_stdlib::prelude::DelegateKey::new(
-            [0u8; 32],
-            freenet_stdlib::prelude::CodeHash::new([0u8; 32]),
-        ));
-        let denied = removal_failure(
-            "abc",
-            Ok(GhostkeyResponse::PermissionDenied {
-                fingerprint: "abc".into(),
-                requestor,
-            }),
-        );
+        let denied = removal_failure("abc", Ok(denied("abc")));
         assert!(denied.unwrap().contains("not allowed"));
 
         let error = removal_failure(

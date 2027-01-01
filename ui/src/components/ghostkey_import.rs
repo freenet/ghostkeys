@@ -589,8 +589,9 @@ pub fn ImportDialog(on_close: EventHandler<()>) -> Element {
                                 }
                                 importing.set(false);
                                 // A re-import is how a key that lost its
-                                // signing half is repaired, so recheck.
-                                super::ghostkey_list::load_identity_presence();
+                                // signing half is repaired, and a new key can
+                                // become the default, so recheck.
+                                super::ghostkey_list::refresh_vault_facts();
                                 let imported = total - failures.len();
                                 if failures.is_empty() {
                                     toast::show(
