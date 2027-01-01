@@ -36,8 +36,8 @@
 //! (`present_but_silent`), and collapsing it into "no data" is the data-loss
 //! default both 2026-08 adopters overrode. `fetch_secrets` returns `Err` for
 //! timeout, transport failure, AND answered errors; only a genuine
-//! `ExportAllResult` (possibly empty) or a confirmed-empty presence answer
-//! produces `Ok`.
+//! `ExportAllResult` (possibly empty), a confirmed-empty presence answer, or
+//! proof that the vault can already use every key on offer produces `Ok`.
 //!
 //! # Markers are page-lifetime. A durable marker store is BANNED.
 //!
@@ -73,6 +73,15 @@
 //!   newer one awaiting retry); the sweep would have tried the older copy
 //!   immediately. The sweep re-runs on the next page load anyway, so the
 //!   older copy is only deferred, never lost.
+//!
+//! Since then:
+//!
+//! * **No export when there is nothing to gain.** The sweep exported from every
+//!   predecessor that held keys, on every page load, and from entry 12 on each
+//!   export is a permission prompt. So a user whose keys were all across was
+//!   still asked to approve a copy of them on every visit. A predecessor is now
+//!   asked only if it may hold a key the vault cannot already use
+//!   ([`GkPredecessorIo::nothing_to_gain`]).
 //!
 //! The `UnionAllGenerations` policy re-imports keys deleted on a newer
 //! generation. ghostkeys has no durable deletion tombstones for the sweep to
@@ -182,6 +191,11 @@ impl GkDelegateChannel for NodeChannel {
 /// exactly as expressive as the hand-rolled sweep's.
 pub(crate) struct GkPredecessorIo<'a, C> {
     channel: &'a C,
+    /// The running delegate, asked which keys it can already use.
+    current: DelegateKey,
+    /// Predecessors that were not asked to export, newest first, with the keys
+    /// they list. The current delegate can use every one of those keys.
+    settled: Vec<(DelegateKey, BTreeSet<String>)>,
     /// The presence verdict recorded by `probe_executable`, consulted by
     /// `fetch_secrets` for the same predecessor. Keyed by delegate-key bytes.
     presence: BTreeMap<Vec<u8>, PresenceVerdict>,
@@ -192,11 +206,81 @@ pub(crate) struct GkPredecessorIo<'a, C> {
 }
 
 impl<'a, C: GkDelegateChannel> GkPredecessorIo<'a, C> {
-    pub(crate) fn new(channel: &'a C) -> Self {
+    pub(crate) fn new(channel: &'a C, current: DelegateKey) -> Self {
         Self {
             channel,
+            current,
+            settled: Vec::new(),
             presence: BTreeMap::new(),
             outcome: MigrationOutcome::default(),
+        }
+    }
+
+    /// The keys `predecessor` offers, if the current delegate can already use
+    /// all of them, so that an export could bring nothing. `None` means "ask":
+    /// it covers every answer that is missing, odd or incomplete.
+    ///
+    /// None of these questions prompts. The predecessor's list is enough to
+    /// judge an export by, although it hides keys the vault has no grant on:
+    /// every delegate version exports only keys that it also lists to the same
+    /// caller. An empty list still asks, because this predecessor said it holds
+    /// something, and the empty export is what records that as unreachable.
+    ///
+    /// The current delegate is asked afresh each time rather than trusting the
+    /// startup listing, since newer predecessors may have just supplied keys.
+    /// Its list alone is not enough: a key is listed on its certificate, even
+    /// with the signing key gone, and only the export can heal that.
+    /// `HasIdentity` counts such keys but does not name them, so a single one
+    /// means asking every predecessor.
+    async fn nothing_to_gain(&self, predecessor: &DelegateKey) -> Option<BTreeSet<String>> {
+        let mut offered = self.listed_by(predecessor).await?;
+        if offered.is_empty() {
+            return None;
+        }
+        // The import would decline these anyway.
+        REMOVED.with_borrow(|removed| offered.retain(|fp| !removed.contains(fp)));
+        if offered.is_empty() {
+            return Some(offered);
+        }
+
+        let held = self.listed_by(&self.current).await?;
+        if !offered.is_subset(&held) {
+            return None;
+        }
+        match self
+            .channel
+            .call(
+                &self.current,
+                GhostkeyRequest::HasIdentity,
+                DELEGATE_CALL_TIMEOUT_SECS,
+            )
+            .await
+        {
+            Ok(GhostkeyResponse::IdentityPresence {
+                usable,
+                unusable: 0,
+            }) if usable >= held.len() => Some(offered),
+            _ => None,
+        }
+    }
+
+    /// Waits longer than a probe does: both delegates have shown that they are
+    /// there, and a reply that came after the deadline would be taken for the
+    /// answer to the export.
+    async fn listed_by(&self, delegate: &DelegateKey) -> Option<BTreeSet<String>> {
+        match self
+            .channel
+            .call(
+                delegate,
+                GhostkeyRequest::ListGhostKeys,
+                DELEGATE_CALL_TIMEOUT_SECS,
+            )
+            .await
+        {
+            Ok(GhostkeyResponse::GhostKeyList { keys }) => {
+                Some(keys.into_iter().map(|k| k.fingerprint).collect())
+            }
+            _ => None,
         }
     }
 }
@@ -256,6 +340,10 @@ impl<C: GkDelegateChannel> PredecessorSecretsIo for GkPredecessorIo<'_, C> {
     /// every vault open. This never-prompt-an-empty-predecessor rule must
     /// survive every future edit.
     ///
+    /// Nor is one asked whose keys the vault can already use
+    /// ([`Self::nothing_to_gain`]). One too old to answer `HasIdentity` is
+    /// always asked: those versions export without a prompt.
+    ///
     /// Silence is NEVER `Ok(vec![])` — see the module docs (#19 override).
     async fn fetch_secrets(
         &mut self,
@@ -275,6 +363,18 @@ impl<C: GkDelegateChannel> PredecessorSecretsIo for GkPredecessorIo<'_, C> {
             SweepStep::Export { had_presence } => had_presence,
         };
 
+        if had_presence {
+            if let Some(keys) = self.nothing_to_gain(predecessor).await {
+                info!(
+                    "Not asking legacy delegate {} for its {} key(s): the vault has them",
+                    predecessor.encode(),
+                    keys.len()
+                );
+                self.settled.push((predecessor.clone(), keys));
+                return Ok(Vec::new());
+            }
+        }
+
         let verdict = classify(
             self.channel
                 .call(
@@ -293,6 +393,13 @@ impl<C: GkDelegateChannel> PredecessorSecretsIo for GkPredecessorIo<'_, C> {
         match verdict {
             ProbeVerdict::Exported(keys) => keys
                 .into_iter()
+                // The vault can use these, and has the newer copy.
+                .filter(|k| {
+                    !self
+                        .settled
+                        .iter()
+                        .any(|(_, keys)| keys.contains(&k.fingerprint))
+                })
                 .map(|k| {
                     let pair_key = format!("{CRED_KEY_PREFIX}{}", k.fingerprint).into_bytes();
                     ghostkey_common::to_cbor(&k)
@@ -688,7 +795,7 @@ pub(crate) async fn run_crate_migration<C: GkDelegateChannel>(
     on_imported: impl FnMut(GhostKeyInfo),
 ) -> (MigrationOutcome, DelegateMigrationReport) {
     let lineage = lineage_from_table(table, current);
-    let mut reader = GkPredecessorIo::new(channel);
+    let mut reader = GkPredecessorIo::new(channel, current.clone());
     let mut writer = GkSuccessorIo::new(channel, current.clone(), already_held, on_imported);
 
     let report = migrate_delegate_secrets(
@@ -716,12 +823,39 @@ pub(crate) async fn run_crate_migration<C: GkDelegateChannel>(
         // "first answer naming a key we now hold wins" rule. (The crate
         // walked newest-first; re-sorting here keeps the carry-over's
         // behaviour identical to what shipped.)
-        let mut sources = writer.recovered_from;
-        sources.sort_by_key(|(generation, _, _)| *generation);
+        let sources = default_sources(writer.recovered_from, reader.settled, &lineage);
         carry_default_identity(channel, current, &sources).await;
     }
 
     (outcome, report)
+}
+
+/// The predecessors whose default identity may be adopted, oldest first, each
+/// with the keys it is the newest source of.
+///
+/// A predecessor that was not asked to export counts like one that was.
+/// Without it, an older one that was asked because it holds one key more would
+/// decide alone, and could bring back a default the user has moved on from.
+fn default_sources(
+    recovered: Vec<(u32, DelegateKey, BTreeSet<String>)>,
+    settled: Vec<(DelegateKey, BTreeSet<String>)>,
+    lineage: &[DelegateLineageEntry],
+) -> Vec<(u32, DelegateKey, BTreeSet<String>)> {
+    let mut sources = recovered;
+    sources.extend(settled.into_iter().filter_map(|(key, fingerprints)| {
+        let entry = lineage
+            .iter()
+            .find(|e| e.delegate_key.as_slice() == key.bytes())?;
+        Some((entry.generation, key, fingerprints))
+    }));
+    sources.sort_by_key(|(generation, _, _)| std::cmp::Reverse(*generation));
+    let mut claimed = BTreeSet::new();
+    for (_, _, fingerprints) in &mut sources {
+        fingerprints.retain(|fp| claimed.insert(fp.clone()));
+    }
+    sources.retain(|(_, _, fingerprints)| !fingerprints.is_empty());
+    sources.reverse();
+    sources
 }
 
 thread_local! {
@@ -938,6 +1072,9 @@ mod tests {
         ) -> Result<GhostkeyResponse, DelegateCallError> {
             let n = target.bytes()[0];
             if n == CURRENT {
+                if matches!(request, GhostkeyRequest::ListGhostKeys) {
+                    return Ok(GhostkeyResponse::GhostKeyList { keys: Vec::new() });
+                }
                 let GhostkeyRequest::ImportGhostKey {
                     certificate_pem, ..
                 } = request

@@ -457,8 +457,7 @@ pub(crate) fn claim_migration_run() -> bool {
 /// Recover ghostkeys stored under earlier delegate versions.
 ///
 /// `already_held` is the set of fingerprints the current delegate already has,
-/// so a key present in both is neither re-imported nor reported as recovered
-/// on every startup.
+/// so a key present in both is not reported as recovered on every startup.
 ///
 /// Returns what the sweep found, or `None` if it did not run.
 pub(crate) async fn try_migrate(already_held: Option<Vec<String>>) -> Option<MigrationOutcome> {
