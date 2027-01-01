@@ -343,9 +343,8 @@ $(cat "$missing")
        table users get is the one in THIS checkout. Publishing it would leave
        everyone running those delegates with no migration path.
 
-       Update and rebuild, then re-run:
-         git checkout $BRANCH && git pull --ff-only
-         cargo make publish-ghostkeys"
+       Update, then run the same publish command again:
+         git checkout $BRANCH && git pull --ff-only"
     fi
 }
 
@@ -500,7 +499,7 @@ while :; do
     cat >"$WORK/msg" <<EOF
 chore: record the published delegate hash ${CODE_HASH:0:12}
 
-Written by scripts/record-migration.sh during \`cargo make publish-ghostkeys\`.
+Written by scripts/record-migration.sh just before a publish.
 
 code_hash    = $CODE_HASH
 delegate_key = $DELEGATE_KEY

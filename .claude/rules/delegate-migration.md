@@ -103,6 +103,10 @@ your checkout protects nobody.
 cargo make publish-ghostkeys
 ```
 
+That is the vault's old address. Its new one has `cargo make
+publish-ghostkeys-pq`, with the same checks in the same order;
+`docs/vault-address-move.md` says when to use which.
+
 This builds the delegate, runs `preflight-migration`, builds the UI,
 compresses and signs the webapp, runs `check-migration`, records the hash on
 `origin/main` via `record-migration`, publishes to Freenet, and then re-reads

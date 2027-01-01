@@ -124,7 +124,8 @@ pub(crate) fn MovedBanner() -> Element {
         // No link: leaving would lose the key.
         Carry::NotImported => (
             "The vault has a new address, but your new identity is not saved yet. \
-             Reload this page to try again before you leave it.",
+             Reload this page to try again. If that keeps failing, import it from \
+             your backup before you leave.",
             None,
         ),
     };

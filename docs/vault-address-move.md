@@ -36,7 +36,8 @@ Each publish needs Ian's approval.
    That re-keys the delegate, so do it before step 2.
 2. **Publish this release at the old address:** `cargo make publish-ghostkeys`, then the pointer record.
    Whoever opens the vault from now on has their keys shared with the new address.
-3. **Publish the same commit at the new address:** `cargo make publish-ghostkeys-pq`.
+3. **Publish the same delegate at the new address:** `cargo make publish-ghostkeys-pq`.
+   Run it from an up-to-date `main`: step 2 added the delegate's record there, and a checkout without it is refused.
    The page there always links to the old address, for a user whose keys are not across.
 4. **Point the old address at the new one:** `GHOSTKEYS_VAULT_MOVED=1 cargo make publish-ghostkeys`.
    Set `GHOSTKEYS_VAULT_MOVED` for every later publish there too, or the page stops pointing to the new address.
@@ -52,6 +53,7 @@ Later releases go to the new address, always with `cargo make publish-ghostkeys-
 It records the delegate first: one that is published unrecorded strands its keys at the next re-key.
 The old page can stay as it is: it brings keys as far as its own delegate, where the new address has every right, and the vault there takes them on from there.
 But `delegate-key.json` at the old address then names an older delegate, so publish there too until apps use the pointer record.
+`scripts/publish-pointer-records.sh` also compares the record with the vault at the old address (`WEB_CONTAINER_KEY`), so change that before the publishes there stop.
 
 ## Ending the old address's rights (proposal, not switched on)
 

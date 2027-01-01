@@ -626,17 +626,21 @@ check "exits 2 immediately (a non-numeric count used to spin forever)" $?
 # away from, and nothing else in this suite would notice it moving back: every
 # case above drives the script, not the task that sequences it.
 
-case_start "Makefile keeps record-then-publish-then-verify in that order"
 MK="$REPO_ROOT/Makefile.toml"
-REC_LINE=$(grep -n 'bash scripts/record-migration.sh$' "$MK" | head -1 | cut -d: -f1)
-PUB_LINE=$(grep -n 'fdev network publish' "$MK" | head -1 | cut -d: -f1)
-VER_LINE=$(grep -n 'bash scripts/record-migration.sh --verify-only' "$MK" | head -1 | cut -d: -f1)
-[ -n "$REC_LINE" ] && [ -n "$PUB_LINE" ] && [ -n "$VER_LINE" ]
-check "all three steps are present in publish-ghostkeys" $?
-[ "${REC_LINE:-0}" -lt "${PUB_LINE:-0}" ]
-check "the record is written BEFORE the publish (nothing goes live unrecorded)" $?
-[ "${PUB_LINE:-0}" -lt "${VER_LINE:-0}" ]
-check "the re-verify runs AFTER the publish" $?
+for TASK in publish-ghostkeys publish-ghostkeys-pq; do
+    case_start "$TASK keeps record-then-publish-then-verify in that order"
+    BODY=$(awk -v h="[tasks.$TASK]" '/^\[tasks\./ { on = ($0 == h) } on' "$MK")
+    line_of() { grep -nE "$1" <<<"$BODY" | head -1 | cut -d: -f1; }
+    REC_LINE=$(line_of '^bash scripts/record-migration.sh$')
+    PUB_LINE=$(line_of '^fdev (network|website) publish')
+    VER_LINE=$(line_of '^bash scripts/record-migration.sh --verify-only')
+    [ -n "$REC_LINE" ] && [ -n "$PUB_LINE" ] && [ -n "$VER_LINE" ]
+    check "all three steps are present in $TASK" $?
+    [ "${REC_LINE:-0}" -lt "${PUB_LINE:-0}" ]
+    check "the record is written BEFORE the publish (nothing goes live unrecorded)" $?
+    [ "${PUB_LINE:-0}" -lt "${VER_LINE:-0}" ]
+    check "the re-verify runs AFTER the publish" $?
+done
 grep -q 'preflight-migration' "$MK"
 check "sign-webapp still depends on preflight-migration" $?
 
