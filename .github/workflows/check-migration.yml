@@ -28,7 +28,7 @@ jobs:
       # `rust-toolchain.toml` present, `rustc --version` reports the pinned
       # version while `rustup default` reports stable). The pin is
       # belt-and-braces, not a bug fix.
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1.120.0
         with:
           targets: wasm32-unknown-unknown
 
