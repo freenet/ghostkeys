@@ -457,23 +457,27 @@ check('identity name input has per-identity aria-label',
   (await firstLabelInput.getAttribute('aria-label')) === 'Identity name for 3xKm9Rvp');
 check('Sign button has identity-scoped aria-label preserving visible text',
   (await card3x.locator('button.action-sign').getAttribute('aria-label')) === 'Sign with identity 3xKm9Rvp');
+// 3xKm9Rvp is the highest tier, so it starts as the default and has no such button.
+const setDefaultBtn7b = page.locator('.identity-card', { has: page.locator('code', { hasText: '7bNq2Wft' }) })
+  .locator('button', { hasText: /^Set Default$/ });
 check('Set Default button has identity-scoped aria-label preserving visible text',
-  (await card3x.locator('button', { hasText: /^Set Default$/ }).getAttribute('aria-label')) === 'Set Default for identity 3xKm9Rvp');
+  (await setDefaultBtn7b.getAttribute('aria-label')) === 'Set Default for identity 7bNq2Wft');
 check('Remove button has identity-scoped aria-label preserving visible text',
   (await card3x.locator('button.action-delete').getAttribute('aria-label')) === 'Remove identity 3xKm9Rvp');
 
 // Set Default moves focus to Sign button and announces default change instead of dropping focus to body.
-const setDefaultBtn3x = card3x.locator('button', { hasText: /^Set Default$/ });
-await setDefaultBtn3x.focus();
-await setDefaultBtn3x.click();
+await setDefaultBtn7b.focus();
+await setDefaultBtn7b.click();
 await page.waitForFunction(
-  () => document.activeElement?.id === 'sign-btn-3xKm9Rvp',
+  () => document.activeElement?.id === 'sign-btn-7bNq2Wft',
   null,
   { timeout: 5000 },
 ).catch(() => {});
 check('Set Default moves focus to Sign button and announces default change',
-  (await card3x.locator('button.action-sign').evaluate((el) => document.activeElement === el))
+  (await page.evaluate(() => document.activeElement?.id)) === 'sign-btn-7bNq2Wft'
   && /set as default/i.test(await vaultStatusLive.innerText()));
+check('Set Default moves the badge to that identity and no other',
+  (await page.locator('.identity-card', { has: page.locator('.default-badge') }).locator('code').allInnerTexts()).join() === '7bNq2Wft');
 
 // Delete confirmation prompt exposes alert role, aria-describedby, contextual Yes/No labels, and moves/restores focus on No click and Escape.
 await card3x.locator('button.action-delete').click();
@@ -977,6 +981,62 @@ check('a refused delete returns focus to Remove',
   (await focused()) === 'remove-btn-Hv5sRe8x');
 check('a refused delete leaves Remove available to retry',
   (await cardFor('Hv5sRe8x').locator('button.action-delete').count()) === 1);
+
+// --- The default badge follows the delegate --------------------------------
+const defaultShown = () => page.locator('.identity-card', { has: page.locator('.default-badge') })
+  .locator('code').allInnerTexts().then((fps) => fps.join());
+const defaultBecomes = async (fp) => {
+  await cardFor(fp).locator('.default-badge').waitFor({ timeout: 5000 }).catch(() => {});
+  return (await defaultShown()) === fp;
+};
+// The delegate stores this choice but resolves the default to a key that can sign.
+await page.goto(`${VAULT_URL}#lost-key`, { waitUntil: 'networkidle' });
+await page.reload({ waitUntil: 'networkidle' });
+await page.waitForSelector('.identity-card', { timeout: 20000 });
+await defaultBecomes('3xKm9Rvp');
+await cardFor('Hv5sRe8x').locator('button', { hasText: /^Set Default$/ }).click();
+check('Set Default on an identity that cannot sign says it is not the default',
+  await eventually(page.getByText('Hv5sRe8x is not the default').waitFor({ timeout: 5000 })));
+check('Set Default on an identity that cannot sign leaves the badge on the one in use',
+  (await defaultShown()) === '3xKm9Rvp', await defaultShown());
+check('Set Default on an identity that cannot sign is not announced as done',
+  !/set as default/i.test(await removalStatus.innerText()));
+
+await page.goto(`${VAULT_URL}#refuse-default`, { waitUntil: 'networkidle' });
+await page.reload({ waitUntil: 'networkidle' });
+await page.waitForSelector('.identity-card', { timeout: 20000 });
+check('the default the delegate reports is badged at startup', await defaultBecomes('3xKm9Rvp'), await defaultShown());
+const refusedDefaultBtn = cardFor('7bNq2Wft').locator('button', { hasText: /^Set Default$/ });
+await refusedDefaultBtn.focus();
+await refusedDefaultBtn.click();
+check('a refused Set Default shows the reason',
+  await eventually(page.getByText('stub refuses to change the default').waitFor({ timeout: 5000 })));
+check('a refused Set Default leaves the badge where it was', (await defaultShown()) === '3xKm9Rvp', await defaultShown());
+check('a refused Set Default is not announced as done',
+  !/set as default/i.test(await removalStatus.innerText()));
+check('a refused Set Default stays focused and available to retry',
+  (await focused()) === 'set-default-btn-7bNq2Wft');
+
+await removeCard('3xKm9Rvp');
+check('removing the default identity badges the one that takes over', await defaultBecomes('7bNq2Wft'), await defaultShown());
+
+const topTierCert = '-----BEGIN GHOSTKEY CERTIFICATE-----\nstub-fp:TopTier1\n-----END GHOSTKEY CERTIFICATE-----';
+const topTierKey = '-----BEGIN SIGNING KEY-----\nmock\n-----END SIGNING KEY-----';
+await page.locator('#import-vault-btn').click();
+await page.locator('.dialog textarea').fill(JSON.stringify({
+  fingerprint: 'TopTier1', certificate_pem: topTierCert, signing_key_pem: topTierKey,
+  label: null, delegate_info: 'donation_amount:1000',
+}));
+await page.locator('.dialog .dialog-footer button.btn-glow').click();
+check('importing an identity that becomes the default badges it', await defaultBecomes('TopTier1'), await defaultShown());
+
+const b64 = (text) => Buffer.from(text).toString('base64');
+await page.goto(`${VAULT_URL}#import=${b64(topTierCert)}.${b64(topTierKey)}`, { waitUntil: 'networkidle' });
+await page.reload({ waitUntil: 'networkidle' });
+check('an identity imported from a link at startup is badged if it becomes the default',
+  await defaultBecomes('TopTier1'), await defaultShown());
+await page.goto(VAULT_URL, { waitUntil: 'networkidle' });
+
 // --- No file? The backup text itself (ghostkeys#73) ------------------------
 // Firefox and Safari block the download silently under the gateway's shell
 // CSP (freenet-core#6629), so the user must always have a way to keep a copy

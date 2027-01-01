@@ -79,8 +79,7 @@ fn App() -> Element {
             // Load what the current delegate already holds, so the vault
             // renders immediately and the sweep below knows what it can skip.
             let held = load_ghostkeys().await;
-            components::ghostkey_list::load_default_key();
-            components::ghostkey_list::load_identity_presence();
+            components::ghostkey_list::refresh_vault_facts();
 
             // Import a just-purchased key BEFORE sweeping legacy delegates.
             // It exists nowhere else, and the sweep can take seconds per
@@ -96,9 +95,10 @@ fn App() -> Element {
             let outcome = migration::try_migrate(held).await;
             vault_move::sweep_ended(imported, listed, outcome.as_ref());
 
-            // Re-check after the sweep: it can import keys, and a half-lost
-            // identity recovered from a legacy delegate changes the count.
-            components::ghostkey_list::load_identity_presence();
+            // Re-check after the import and the sweep: both can add keys, the
+            // sweep can carry over the user's default, and a half-lost identity
+            // recovered from a legacy delegate changes the count.
+            components::ghostkey_list::refresh_vault_facts();
         });
     });
 

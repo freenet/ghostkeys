@@ -643,6 +643,34 @@ pub async fn register_delegate() -> Result<(), String> {
 static STUB_IMPORTED: std::sync::Mutex<Vec<ghostkey_common::GhostKeyInfo>> =
     std::sync::Mutex::new(Vec::new());
 
+/// The default the user picked, if any.
+#[cfg(any(
+    not(target_family = "wasm"),
+    feature = "no-sync",
+    feature = "example-data"
+))]
+static STUB_DEFAULT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Whether the page was opened with this URL fragment, which is how the
+/// browser checks ask the stub to refuse something.
+#[cfg(any(
+    not(target_family = "wasm"),
+    feature = "no-sync",
+    feature = "example-data"
+))]
+fn stub_page_hash_is(_expected: &str) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|w| w.location().hash().ok())
+            .is_some_and(|hash| hash == _expected)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
 #[cfg(any(
     not(target_family = "wasm"),
     feature = "no-sync",
@@ -655,8 +683,9 @@ pub async fn send_request(request: GhostkeyRequest) -> Result<GhostkeyResponse, 
         }),
         // Answered late, like a real node, so the browser checks can try to
         // close the dialog mid-restore. A certificate naming `stub-fp:X`
-        // imports as identity X. One that also says `stub-lost` is reported as
-        // imported without being kept, and `stub-refused` is an error.
+        // imports as identity X, and one named `Top...` outranks the fixtures.
+        // One that also says `stub-lost` is reported as imported without being
+        // kept, and `stub-refused` is an error.
         GhostkeyRequest::ImportGhostKey {
             certificate_pem, ..
         } => {
@@ -673,7 +702,12 @@ pub async fn send_request(request: GhostkeyRequest) -> Result<GhostkeyResponse, 
                 .and_then(|(_, rest)| rest.split_whitespace().next())
                 .unwrap_or("mock1234")
                 .to_string();
-            let notary_info = "example_import".to_string();
+            let notary_info = if fingerprint.starts_with("Top") {
+                "donation_amount:1000"
+            } else {
+                "example_import"
+            }
+            .to_string();
             if !certificate_pem.contains("stub-lost") {
                 STUB_IMPORTED
                     .lock()
@@ -730,20 +764,55 @@ pub async fn send_request(request: GhostkeyRequest) -> Result<GhostkeyResponse, 
             dioxus::logger::tracing::info!("stub received DeleteGhostKey {fingerprint}");
             #[cfg(target_arch = "wasm32")]
             gloo_timers::future::sleep(std::time::Duration::from_millis(1500)).await;
-            #[cfg(target_arch = "wasm32")]
-            let refuse = fingerprint == "Hv5sRe8x"
-                && web_sys::window()
-                    .and_then(|w| w.location().hash().ok())
-                    .is_some_and(|hash| hash == "#refuse-delete");
-            #[cfg(not(target_arch = "wasm32"))]
-            let refuse = false;
-            if refuse {
+            if fingerprint == "Hv5sRe8x" && stub_page_hash_is("#refuse-delete") {
                 Ok(GhostkeyResponse::Error {
                     message: "stub refuses to delete this one".into(),
                 })
             } else {
                 Ok(GhostkeyResponse::Deleted { fingerprint })
             }
+        }
+        // Opening the page with `#refuse-default` makes this fail.
+        GhostkeyRequest::SetDefaultKey { fingerprint } => {
+            if stub_page_hash_is("#refuse-default") {
+                return Ok(GhostkeyResponse::Error {
+                    message: "stub refuses to change the default".into(),
+                });
+            }
+            if let Ok(mut chosen) = STUB_DEFAULT.lock() {
+                *chosen = Some(fingerprint.clone());
+            }
+            Ok(GhostkeyResponse::DefaultKeySet { fingerprint })
+        }
+        // Resolved as the real delegate does: the user's choice while it can
+        // still sign, else the highest tier that can. Opening the page with
+        // `#lost-key` makes one fixture key unable to.
+        GhostkeyRequest::GetDefaultKey => {
+            let keys =
+                dioxus::prelude::ReadableExt::peek(&crate::components::ghostkey_list::GHOSTKEYS);
+            let tier = |k: &&ghostkey_common::GhostKeyInfo| {
+                k.notary_info
+                    .strip_prefix("donation_amount:")
+                    .and_then(|amount| amount.parse::<u32>().ok())
+                    .unwrap_or(0)
+            };
+            let can_sign = |k: &&ghostkey_common::GhostKeyInfo| {
+                !(k.fingerprint == "Hv5sRe8x" && stub_page_hash_is("#lost-key"))
+            };
+            let chosen = STUB_DEFAULT.lock().ok().and_then(|chosen| chosen.clone());
+            Ok(GhostkeyResponse::DefaultKeyResult {
+                fingerprint: chosen
+                    .filter(|fp| keys.iter().filter(can_sign).any(|k| &k.fingerprint == fp))
+                    .or_else(|| {
+                        // `max_by_key` keeps the last of equals; the delegate
+                        // keeps the first.
+                        keys.iter()
+                            .rev()
+                            .filter(can_sign)
+                            .max_by_key(tier)
+                            .map(|k| k.fingerprint.clone())
+                    }),
+            })
         }
         // One identity that cannot sign, so `cargo make dev` shows the warning
         // banner. Reproducing it for real would mean deliberately destroying a
