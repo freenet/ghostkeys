@@ -232,6 +232,11 @@ impl<'a, C: GkDelegateChannel> GkPredecessorIo<'a, C> {
     /// with the signing key gone, and only the export can heal that.
     /// `HasIdentity` counts such keys but does not name them, so a single one
     /// means asking every predecessor.
+    ///
+    /// Two users are therefore still prompted on every visit: one whose vault
+    /// holds a half-lost key that no predecessor can heal, and one whose
+    /// predecessor lists a half-lost key, which it can never export, beside a
+    /// healthy one. From here neither can be told from a key worth asking for.
     async fn nothing_to_gain(&self, predecessor: &DelegateKey) -> Option<BTreeSet<String>> {
         let mut offered = self.listed_by(predecessor).await?;
         if offered.is_empty() {
@@ -334,9 +339,9 @@ impl<C: GkDelegateChannel> PredecessorSecretsIo for GkPredecessorIo<'_, C> {
     ///
     /// A predecessor that answered "I hold nothing" is skipped WITHOUT
     /// sending `ExportAllGhostKeys` (`Ok(vec![])` directly): delegates from
-    /// entry 12 onward raise a private-key confirmation dialog on export, and
-    /// older delegates may prompt unconditionally, so probing an empty
-    /// predecessor would put an unexplained dialog in front of the user on
+    /// entry 12 onward raise a private-key confirmation dialog on export,
+    /// and the vault cannot tell which ones do, so exporting from an empty
+    /// predecessor could put an unexplained dialog in front of the user on
     /// every vault open. This never-prompt-an-empty-predecessor rule must
     /// survive every future edit.
     ///

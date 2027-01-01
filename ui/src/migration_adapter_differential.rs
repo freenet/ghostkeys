@@ -468,10 +468,9 @@ fn every_recorded_scenario_matches_through_the_real_adapter() {
 // ===========================================================================
 
 /// An empty predecessor is skipped WITHOUT `ExportAllGhostKeys`: delegates
-/// from entry 12 onward raise a private-key confirmation dialog on export
-/// (and old delegates may prompt unconditionally), so exporting from the
-/// eleven-ish empty legacy entries would put unexplained dialogs in front of
-/// the user on every vault open.
+/// from entry 12 onward raise a private-key confirmation dialog on export,
+/// so exporting from the eleven-ish empty legacy entries would put unexplained
+/// dialogs in front of the user on every vault open.
 #[test]
 fn an_empty_predecessor_is_never_asked_for_keys() {
     let preds = predecessors(vec![PredecessorState::RegisteredButEmpty]);
@@ -603,6 +602,14 @@ fn an_unclear_answer_never_skips_the_export() {
             unusable: 1,
         })
     };
+    // As many usable as are listed, but one of them is a key that the vault has
+    // no grant on, so a listed one is the broken one.
+    let hidden_usable: Reply = || {
+        Ok(GhostkeyResponse::IdentityPresence {
+            usable: 2,
+            unusable: 1,
+        })
+    };
     // Two keys listed a moment ago, one counted now: one has gone.
     let one_gone: Reply = || {
         Ok(GhostkeyResponse::IdentityPresence {
@@ -635,6 +642,12 @@ fn an_unclear_answer_never_skips_the_export() {
             wrong,
         ),
         ("current key broken", &current, Ask::Presence, one_broken),
+        (
+            "current key broken, hidden one usable",
+            &current,
+            Ask::Presence,
+            hidden_usable,
+        ),
         ("current key gone", &current, Ask::Presence, one_gone),
     ] {
         let (preds, mut node) = all_across();
@@ -1062,6 +1075,40 @@ fn a_predecessor_that_was_not_asked_keeps_its_say_in_the_default() {
         1,
         "the older copy of fpOld is not written over the one in use"
     );
+}
+
+/// On a first visit the older predecessor is not asked, because the newer one
+/// has just supplied its key. Its outdated default must not win for that.
+#[test]
+fn the_newest_source_of_a_key_decides_the_default_on_a_first_visit() {
+    let preds = predecessors(vec![
+        PredecessorState::HoldsAndExports(vec![key("fpOld", None)]),
+        PredecessorState::HoldsAndExports(vec![key("fpOld", None), key("fpChosen", None)]),
+    ]);
+    let mut node = MockNode::new(&preds, Namespace::default());
+    for (pred, default) in preds.iter().zip(["fpOld", "fpChosen"]) {
+        node.pred_defaults
+            .insert(pred.entry.delegate_key.to_vec(), Some(default.into()));
+    }
+    run_adapter(&node, &preds, held(&node));
+
+    assert_eq!(node.exports_from(&preds[0]), 0);
+    assert_eq!(
+        node.defaults_set.borrow().as_slice(),
+        &["fpChosen".to_string()]
+    );
+}
+
+/// The startup is wasm-only, so pin the wiring: with the listing failed and
+/// every predecessor skipped, only a second listing fills the page.
+#[test]
+fn a_failed_startup_listing_is_tried_again_after_the_sweep() {
+    let main = include_str!("main.rs");
+    let sweep = main.find("migration::try_migrate(held)").expect("sweep");
+    let retry = main
+        .find("if !listed {\n                load_ghostkeys().await;")
+        .expect("a failed listing is not tried again");
+    assert!(sweep < retry);
 }
 
 /// The adapter's probe mapping, pinned per reply kind. `probe_executable`
