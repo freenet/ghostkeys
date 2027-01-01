@@ -40,6 +40,7 @@ Two things we would rather you learned here than discovered later:
 
 - **ghostkeys does not keep this key offline.** It is the same key used on every vault publish. ghostkeys has no separate author identity — ghost keys are per-*user* blind-signed certificates, so this is the only publisher identity it has.
 - **Rotating it would move everything at once** — the vault's web container address and the pointer address. That would strand anyone who baked in the author vk, so it is a coordinated flag day, not routine key hygiene.
+- **The vault itself will move once**, to a post-quantum address. The pointer record keeps this key and its address. See [Moving the vault](docs/vault-address-move.md), also for what an app needs when it moves.
 
 ### The pointer
 
