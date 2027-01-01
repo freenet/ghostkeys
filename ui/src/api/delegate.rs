@@ -639,7 +639,9 @@ pub async fn register_delegate() -> Result<(), String> {
     feature = "no-sync",
     feature = "example-data"
 ))]
-static STUB_IMPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// What the stub was asked to import and "kept".
+static STUB_IMPORTED: std::sync::Mutex<Vec<ghostkey_common::GhostKeyInfo>> =
+    std::sync::Mutex::new(Vec::new());
 
 #[cfg(any(
     not(target_family = "wasm"),
@@ -648,25 +650,45 @@ static STUB_IMPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 ))]
 pub async fn send_request(request: GhostkeyRequest) -> Result<GhostkeyResponse, DelegateCallError> {
     match request {
-        GhostkeyRequest::ListGhostKeys => Ok(GhostkeyResponse::GhostKeyList { keys: vec![] }),
+        GhostkeyRequest::ListGhostKeys => Ok(GhostkeyResponse::GhostKeyList {
+            keys: STUB_IMPORTED.lock().unwrap().clone(),
+        }),
         // Answered late, like a real node, so the browser checks can try to
         // close the dialog mid-restore. A certificate naming `stub-fp:X`
-        // imports as identity X.
+        // imports as identity X. One that also says `stub-lost` is reported as
+        // imported without being kept, and `stub-refused` is an error.
         GhostkeyRequest::ImportGhostKey {
             certificate_pem, ..
         } => {
             dioxus::logger::tracing::info!("stub received ImportGhostKey");
             #[cfg(target_arch = "wasm32")]
             gloo_timers::future::sleep(std::time::Duration::from_millis(400)).await;
-            STUB_IMPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
+            if certificate_pem.contains("stub-refused") {
+                return Ok(GhostkeyResponse::Error {
+                    message: "stub could not store the signing key".into(),
+                });
+            }
             let fingerprint = certificate_pem
                 .split_once("stub-fp:")
                 .and_then(|(_, rest)| rest.split_whitespace().next())
                 .unwrap_or("mock1234")
                 .to_string();
+            let notary_info = "example_import".to_string();
+            if !certificate_pem.contains("stub-lost") {
+                STUB_IMPORTED
+                    .lock()
+                    .unwrap()
+                    .push(ghostkey_common::GhostKeyInfo {
+                        fingerprint: fingerprint.clone(),
+                        label: None,
+                        notary_info: notary_info.clone(),
+                        verifying_key_bytes: None,
+                        backed_up: false,
+                    });
+            }
             Ok(GhostkeyResponse::ImportResult {
                 fingerprint,
-                notary_info: "example_import".into(),
+                notary_info,
             })
         }
         GhostkeyRequest::SetLabel { fingerprint, label } => {
@@ -725,10 +747,10 @@ pub async fn send_request(request: GhostkeyRequest) -> Result<GhostkeyResponse, 
         }
         // One identity that cannot sign, so `cargo make dev` shows the warning
         // banner. Reproducing it for real would mean deliberately destroying a
-        // signing key. Any import counts as repairing it.
+        // signing key. Any import that is kept counts as repairing it.
         GhostkeyRequest::HasIdentity => Ok(GhostkeyResponse::IdentityPresence {
             usable: 3,
-            unusable: usize::from(!STUB_IMPORTED.load(std::sync::atomic::Ordering::Relaxed)) as _,
+            unusable: usize::from(STUB_IMPORTED.lock().unwrap().is_empty()) as _,
         }),
         _ => Ok(GhostkeyResponse::Error {
             message: "Mock mode".into(),

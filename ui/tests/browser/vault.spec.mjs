@@ -1127,6 +1127,39 @@ await page.waitForTimeout(1500);
 check('every identity in the backup is restored',
   logged('stub received ImportGhostKey') - before === 3, `${logged('stub received ImportGhostKey') - before}`);
 
+// --- Purchase link: the address is the only other copy of the key -----------
+// Not the address that the example data already offers a way back to.
+const WAY_BACK = 'FGP2peU98JWhtHoLeUgnBD9gazVd2FS5mZGe14WZrZfM';
+const openPurchaseLink = async (fp, extra = '') => {
+  const b64 = (text) => Buffer.from(text).toString('base64url');
+  const tab = await browser.newPage();
+  tab.on('pageerror', (e) => consoleErrors.push(`pageerror: ${e.message}`));
+  await tab.goto(`${VAULT_URL}#import=${b64(`stub-fp:${fp} ${extra}`)}.${b64('mock')}`
+    + `&return_to=${WAY_BACK}`);
+  await tab.locator('.toast').first().waitFor({ timeout: 20000 }).catch(() => {});
+  const seen = {
+    toast: await tab.locator('.toast').first().innerText().catch(() => ''),
+    errors: await tab.locator('.toast.toast-error').count(),
+    hash: new URL(tab.url()).hash,
+    cards: await tab.locator('.identity-card', { has: tab.locator('code', { hasText: fp }) }).count(),
+    wayBack: await tab.getByText(`Return to ${WAY_BACK.slice(0, 8)}`).count(),
+  };
+  await tab.close();
+  return seen;
+};
+const kept = await openPurchaseLink('Bought01');
+check('a purchase link whose key is stored is cleared from the address',
+  kept.hash === '' && kept.errors === 0 && kept.cards === 1 && kept.wayBack > 0, JSON.stringify(kept));
+const lost = await openPurchaseLink('Bought02', 'stub-lost');
+check('a purchase link whose key is not stored stays in the address, with a warning',
+  lost.hash.startsWith('#import=') && lost.errors === 1 && /reload/.test(lost.toast)
+    && lost.cards === 0 && lost.wayBack === 0, JSON.stringify(lost));
+const refused = await openPurchaseLink('Bought03', 'stub-refused');
+check('a failed import says why, and that the key is still in the address',
+  refused.hash.startsWith('#import=') && refused.errors === 1
+    && /could not store the signing key/.test(refused.toast) && /still in this page's address/.test(refused.toast)
+    && refused.cards === 0 && refused.wayBack === 0, JSON.stringify(refused));
+
 // --- Downloads inside the gateway shell (ghostkeys#73) ----------------------
 // On a real node the vault is framed by the shell, whose CSP is
 // `frame-src 'self'`. Firefox and Safari silently drop an `<a download>` started

@@ -3,6 +3,7 @@ use freenet_stdlib::prelude::ContractInstanceId;
 use ghostkey_common::{GhostKeyInfo, GhostkeyRequest, GhostkeyResponse};
 
 use crate::api;
+use crate::api::delegate::DelegateCallError;
 use crate::components::ghostkey_list;
 use crate::components::toast::{self, ToastKind};
 
@@ -284,6 +285,18 @@ pub fn warn_not_imported() {
     );
 }
 
+/// Say what went wrong with an import, and that closing this tab may lose the
+/// key.
+fn warn_still_in_address(problem: &str) {
+    toast::show(
+        format!(
+            "{problem}. Keep this tab open and reload to try again -- your key is \
+             still in this page's address."
+        ),
+        ToastKind::Error,
+    );
+}
+
 /// Hand a parsed payload to the delegate. Returns whether the key landed: until
 /// it has, the only copy is in this page's address.
 pub async fn import(pending: PendingImport) -> bool {
@@ -304,21 +317,20 @@ pub async fn import(pending: PendingImport) -> bool {
     .await;
 
     match result {
-        Ok(GhostkeyResponse::ImportResult {
-            fingerprint,
-            notary_info,
-        }) => {
+        Ok(GhostkeyResponse::ImportResult { fingerprint, .. }) => {
+            // Clearing the address drops the only other copy, so first ask the
+            // delegate, in a call of its own, whether it holds the key.
+            let listed = api::delegate::send_request(GhostkeyRequest::ListGhostKeys).await;
+            let Some(stored) = find_listed(listed, &fingerprint) else {
+                error!("Auto-import: {fingerprint} was reported as imported but is not confirmed");
+                warn_still_in_address(&format!(
+                    "Your ghostkey {fingerprint} may NOT have been saved: the vault \
+                     could not confirm that it is stored"
+                ));
+                return false;
+            };
             info!("Auto-imported ghostkey: {fingerprint}");
-            ghostkey_list::add_ghostkey(GhostKeyInfo {
-                fingerprint: fingerprint.clone(),
-                label: None,
-                notary_info,
-                verifying_key_bytes: None,
-                // Optimistic placeholder; the delegate is the authority and
-                // overwrites it on the next `ListGhostKeys`. A key that just
-                // arrived via a purchase URL has no backup anywhere.
-                backed_up: false,
-            });
+            ghostkey_list::add_ghostkey(stored);
             clear_hash();
             toast::show(
                 format!("Ghostkey {fingerprint} imported successfully"),
@@ -334,21 +346,50 @@ pub async fn import(pending: PendingImport) -> bool {
         }
         Ok(GhostkeyResponse::Error { message }) => {
             error!("Auto-import failed: {message}");
-            toast::show(format!("Import failed: {message}"), ToastKind::Error);
+            warn_still_in_address(&format!("Import failed: {message}"));
         }
         Ok(other) => {
             error!(
                 "Auto-import: unexpected response: {}",
                 api::delegate::response_kind(&other)
             );
-            toast::show("Import failed: unexpected response", ToastKind::Error);
+            warn_still_in_address("Import failed: unexpected response");
         }
         Err(e) => {
             error!("Auto-import request failed: {e}");
-            toast::show(format!("Import failed: {e}"), ToastKind::Error);
+            warn_still_in_address(&format!("Import failed: {e}"));
         }
     }
     false
+}
+
+/// The entry for `fingerprint` in a reply to `ListGhostKeys`. No usable answer
+/// counts as not listed.
+///
+/// The list shows that the certificate, the index entry and the vault's own
+/// access are stored, but says nothing about the signing key. The delegate
+/// reads that one back itself before it answers `ImportResult`, and the only
+/// request that would return it here, an export, asks the user first.
+fn find_listed(
+    reply: Result<GhostkeyResponse, DelegateCallError>,
+    fingerprint: &str,
+) -> Option<GhostKeyInfo> {
+    match reply {
+        Ok(GhostkeyResponse::GhostKeyList { keys }) => {
+            keys.into_iter().find(|k| k.fingerprint == fingerprint)
+        }
+        Ok(other) => {
+            warn!(
+                "Could not confirm the import: unexpected response: {}",
+                api::delegate::response_kind(&other)
+            );
+            None
+        }
+        Err(e) => {
+            warn!("Could not confirm the import: {e}");
+            None
+        }
+    }
 }
 
 fn get_hash() -> Option<String> {
@@ -586,6 +627,45 @@ mod tests {
     fn a_plain_route_is_carried_through() {
         let p = parse_with(A_CONTRACT_ID, "rooms%2Fabc%23%2Fthread%2F12").unwrap();
         assert_eq!(p.return_path.as_deref(), Some("rooms/abc#/thread/12"));
+    }
+
+    /// Anything but a list that names the key must leave the purchase link in
+    /// the address.
+    #[test]
+    fn only_a_list_naming_the_key_confirms_an_import() {
+        let list = |fps: &[&str]| {
+            Ok(GhostkeyResponse::GhostKeyList {
+                keys: fps
+                    .iter()
+                    .map(|fp| GhostKeyInfo {
+                        fingerprint: fp.to_string(),
+                        label: None,
+                        notary_info: String::new(),
+                        verifying_key_bytes: None,
+                        backed_up: false,
+                    })
+                    .collect(),
+            })
+        };
+        let found = find_listed(list(&["other", "bought"]), "bought");
+        assert_eq!(found.map(|k| k.fingerprint).as_deref(), Some("bought"));
+
+        for unconfirmed in [
+            list(&[]),
+            list(&["other"]),
+            Ok(GhostkeyResponse::Error {
+                message: "no".into(),
+            }),
+            Ok(GhostkeyResponse::ImportResult {
+                fingerprint: "bought".into(),
+                notary_info: String::new(),
+            }),
+            Err(DelegateCallError::TimedOut),
+            Err(DelegateCallError::NotRegistered),
+        ] {
+            let shown = format!("{unconfirmed:?}");
+            assert!(find_listed(unconfirmed, "bought").is_none(), "{shown}");
+        }
     }
 
     #[test]
