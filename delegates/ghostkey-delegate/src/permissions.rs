@@ -19,10 +19,29 @@
 use std::collections::BTreeSet;
 
 use crate::env::DelegateEnv;
+use freenet_stdlib::prelude::ContractInstanceId;
 use ghostkey_common::{from_cbor, to_cbor, GhostkeyScope, SignatureRequestor};
 use serde::{Deserialize, Serialize};
 
 use crate::logging;
+
+/// The address the vault is served from today, signed with one Ed25519 key.
+pub(crate) fn old_vault() -> SignatureRequestor {
+    vault(include_str!("../../../published-contract/contract-id.txt"))
+}
+
+/// The post-quantum address the vault moves to (docs/vault-address-move.md).
+pub(crate) fn new_vault() -> SignatureRequestor {
+    vault(include_str!(
+        "../../../published-contract/contract-id-pq.txt"
+    ))
+}
+
+fn vault(address: &str) -> SignatureRequestor {
+    SignatureRequestor::WebApp(
+        ContractInstanceId::from_base58(address.trim()).expect("a committed vault address"),
+    )
+}
 
 /// One app/delegate's permission record for a single ghostkey.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -156,6 +175,11 @@ pub fn has_scope(
 
 /// Add `scopes` to the grant for `requestor` on `fingerprint`. Creates the
 /// grant entry if the requestor has none yet.
+///
+/// What the vault's old address gets, its new address gets too, in the same
+/// write. A vault at a new address is a stranger to this delegate, and nothing
+/// else can hand it `Export`, `Delete` or `Admin`. It does not work the other
+/// way round: the old address's key is the weaker one.
 #[must_use]
 pub fn grant_scopes(
     ctx: &mut dyn DelegateEnv,
@@ -163,7 +187,10 @@ pub fn grant_scopes(
     requestor: &SignatureRequestor,
     scopes: BTreeSet<GhostkeyScope>,
 ) -> bool {
-    let grants = with_grant(load(ctx, fingerprint), requestor, scopes);
+    let mut grants = with_grant(load(ctx, fingerprint), requestor, scopes.clone());
+    if *requestor == old_vault() {
+        grants = with_grant(grants, &new_vault(), scopes);
+    }
     save(ctx, fingerprint, &grants)
 }
 
@@ -189,14 +216,23 @@ pub fn grant_third_party(
     grant_scopes(ctx, fingerprint, requestor, third_party_scope_set())
 }
 
-/// Remove every grant `requestor` holds on `fingerprint`.
+/// Remove every grant `requestor` holds on `fingerprint`, on behalf of
+/// `revoked_by`.
+///
+/// Taking the vault's old address off a key takes its new one off as well,
+/// since both are the same vault. The exception is the new address asking: that
+/// is how the old one's rights end after the move.
 #[must_use]
 pub fn revoke_all(
     ctx: &mut dyn DelegateEnv,
     fingerprint: &str,
     requestor: &SignatureRequestor,
+    revoked_by: &SignatureRequestor,
 ) -> bool {
-    let grants = without_grants_for(load(ctx, fingerprint), requestor);
+    let mut grants = without_grants_for(load(ctx, fingerprint), requestor);
+    if *requestor == old_vault() && *revoked_by != new_vault() {
+        grants = without_grants_for(grants, &new_vault());
+    }
     save(ctx, fingerprint, &grants)
 }
 

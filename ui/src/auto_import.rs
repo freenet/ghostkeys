@@ -284,8 +284,9 @@ pub fn warn_not_imported() {
     );
 }
 
-/// Hand a parsed payload to the delegate.
-pub async fn import(pending: PendingImport) {
+/// Hand a parsed payload to the delegate. Returns whether the key landed: until
+/// it has, the only copy is in this page's address.
+pub async fn import(pending: PendingImport) -> bool {
     info!(
         "Importing ghostkey from URL fragment (cert: {} bytes, sk: {} bytes)",
         pending.certificate_pem.len(),
@@ -329,6 +330,7 @@ pub async fn import(pending: PendingImport) {
             if let Some(id) = return_to {
                 ghostkey_list::offer_return_to(id, return_path);
             }
+            return true;
         }
         Ok(GhostkeyResponse::Error { message }) => {
             error!("Auto-import failed: {message}");
@@ -346,6 +348,7 @@ pub async fn import(pending: PendingImport) {
             toast::show(format!("Import failed: {e}"), ToastKind::Error);
         }
     }
+    false
 }
 
 fn get_hash() -> Option<String> {

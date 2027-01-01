@@ -4,9 +4,11 @@ default_to_workspace = false
 [env]
 CONTRACT_TARGET = "wasm32-unknown-unknown"
 BUILD_PROFILE = "release"
-CONTRACT_ID = "DLog47hEsrtuGT4N5XCeMBG45m4n1aWM89tBZXue2E1N"
+# To build for the vault's other address: docs/vault-address-move.md
+CONTRACT_ID = { value = "DLog47hEsrtuGT4N5XCeMBG45m4n1aWM89tBZXue2E1N", condition = { env_not_set = ["CONTRACT_ID"] } }
 WEB_CONTAINER_TOOL = "${HOME}/code/freenet/river/main/target/native/x86_64-unknown-linux-gnu/release/web-container-tool"
 KEY_FILE = "${HOME}/.config/ghostkeys/web-container-keys.toml"
+PQ_KEY_FILE = "${HOME}/.config/ghostkeys/web-container-keys-pq.toml"
 
 # --- Build tasks ---
 
@@ -65,7 +67,7 @@ args = ["scripts/build-delegate.sh"]
 description = "Build the Dioxus UI"
 dependencies = ["build-delegate"]
 command = "dx"
-args = ["build", "--${BUILD_PROFILE}"]
+args = ["build", "--${BUILD_PROFILE}", "--base-path", "v1/contract/web/${CONTRACT_ID}"]
 cwd = "./ui"
 
 [tasks.write-delegate-pointer]
@@ -106,8 +108,8 @@ dependencies = ["compress-webapp"]
 command = "bash"
 args = ["scripts/check-delegate-pointer.sh"]
 
-[tasks.sign-webapp]
-description = "Sign the webapp archive with the web-container-tool"
+[tasks.check-webapp]
+description = "Build the webapp archive for CONTRACT_ID and run every check before a publish"
 # preflight-migration first, and deliberately ahead of compress-webapp: it is
 # the one check whose answer can make the whole build pointless, so paying for
 # a UI build before asking it wastes the operator's time for nothing.
@@ -117,7 +119,17 @@ dependencies = [
   "check-migration",
   "check-delegate-pointer",
 ]
+command = "bash"
+args = ["scripts/check-bundle-address.sh", "${CONTRACT_ID}"]
+
+[tasks.sign-webapp]
+description = "Sign the webapp archive with the web-container-tool"
+dependencies = ["check-webapp"]
 script = '''
+if [ "$CONTRACT_ID" != "$(cat published-contract/contract-id.txt)" ]; then
+  echo "ERROR: CONTRACT_ID is $CONTRACT_ID, but this signs for the address in contract-id.txt" >&2
+  exit 1
+fi
 VERSION=$(( $(date +%s) / 60 ))
 echo "Signing with version: $VERSION"
 ${WEB_CONTAINER_TOOL} sign \
@@ -172,6 +184,24 @@ echo "Published to: http://127.0.0.1:7509/v1/contract/web/${CONTRACT_ID}/"
 # actually live. Cheap, and it catches the one case the pre-publish run cannot:
 # the branch being rewritten in between.
 echo ""
+bash scripts/record-migration.sh --verify-only
+'''
+
+[tasks.publish-ghostkeys-pq]
+description = "Publish the ghostkey UI at the vault's post-quantum address (docs/vault-address-move.md)"
+# The same checks and the same order as publish-ghostkeys, whose comments say
+# why the delegate is recorded before anything is published.
+script = '''
+set -e
+ID="$(cat published-contract/contract-id-pq.txt)"
+ADDRESS="$(fdev website address --key "${PQ_KEY_FILE}")"
+if [ "$ADDRESS" != "$ID" ]; then
+  echo "ERROR: fdev would publish at $ADDRESS, but contract-id-pq.txt says $ID" >&2
+  exit 1
+fi
+CONTRACT_ID="$ID" cargo make check-webapp
+bash scripts/record-migration.sh
+fdev website publish target/webapp/webapp.tar.xz --key "${PQ_KEY_FILE}"
 bash scripts/record-migration.sh --verify-only
 '''
 

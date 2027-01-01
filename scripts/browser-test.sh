@@ -38,6 +38,14 @@ fi
 SERVE_ROOT="$(mktemp -d)"
 mkdir -p "$SERVE_ROOT$CONTRACT_PATH"
 cp -r "$BUNDLE"/* "$SERVE_ROOT$CONTRACT_PATH/"
+# And at the vault's post-quantum address, which needs a build of its own.
+NEW_PATH="/v1/contract/web/$(cat published-contract/contract-id-pq.txt)"
+echo "==> Building UI for the post-quantum address"
+(cd ui && dx build --release --features example-data,no-sync --base-path "${NEW_PATH#/}" >/dev/null)
+# The page would also work with assets from the old path, which is served here.
+bash scripts/check-bundle-address.sh "${NEW_PATH##*/}"
+mkdir -p "$SERVE_ROOT$NEW_PATH"
+cp -r "$BUNDLE"/* "$SERVE_ROOT$NEW_PATH/"
 
 SERVER_PID=""
 cleanup() {
@@ -63,4 +71,4 @@ curl -sf -o /dev/null "$URL" || { echo "ERROR: server never came up at $URL" >&2
 echo "==> Running browser checks"
 cd ui/tests/browser
 [ -d node_modules ] || npm install --silent
-VAULT_URL="$URL" node vault.spec.mjs
+NEW_VAULT_URL="http://127.0.0.1:$PORT$NEW_PATH/" VAULT_URL="$URL" node vault.spec.mjs

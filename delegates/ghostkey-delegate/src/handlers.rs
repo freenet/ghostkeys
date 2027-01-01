@@ -45,11 +45,15 @@ pub(crate) fn load_index(ctx: &dyn DelegateEnv) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Save the fingerprint index to secrets.
-fn save_index(ctx: &mut dyn DelegateEnv, index: &[String]) {
-    if let Ok(bytes) = to_cbor(&index) {
-        ctx.set_secret(INDEX_KEY, &bytes);
-    }
+/// Save the fingerprint index to secrets. Returns whether it landed.
+#[must_use]
+fn save_index(ctx: &mut dyn DelegateEnv, index: &[String]) -> bool {
+    to_cbor(&index).is_ok_and(|bytes| ctx.set_secret(INDEX_KEY, &bytes))
+}
+
+/// Whether `fp` has a signing key that `handle_sign` can use.
+fn has_valid_signing_key(ctx: &dyn DelegateEnv, fp: &str) -> bool {
+    ctx.get_secret(&sk_key(fp)).is_some_and(|sk| sk.len() == 32)
 }
 
 /// Load a certificate from secrets.
@@ -195,48 +199,75 @@ fn handle_import(
         };
     }
 
-    // Compute fingerprint
+    match store_ghostkey(ctx, &cert, &sk, requestor) {
+        Ok(fingerprint) => GhostkeyResponse::ImportResult {
+            fingerprint,
+            notary_info: info,
+        },
+        Err(message) => GhostkeyResponse::Error { message },
+    }
+}
+
+/// Store a verified ghostkey and give `owner` every scope on it.
+///
+/// `Ok` means every part landed. The caller drops its own copy of a key that
+/// may exist nowhere else when it hears that.
+fn store_ghostkey(
+    ctx: &mut dyn DelegateEnv,
+    cert: &GhostkeyCertificateV1,
+    sk: &SigningKey,
+    owner: &SignatureRequestor,
+) -> Result<String, String> {
     let fp = fingerprint(&cert.verifying_key);
     logging::info(&format!("Importing ghostkey {fp}"));
 
-    // Store certificate (CBOR)
-    let cert_bytes = match Armorable::to_bytes(&cert) {
-        Ok(b) => b,
-        Err(e) => {
-            return GhostkeyResponse::Error {
-                message: format!("serialize certificate: {e}"),
-            }
+    let cert_bytes =
+        Armorable::to_bytes(cert).map_err(|e| format!("serialize certificate: {e}"))?;
+    let old_index = load_index(ctx);
+    let is_new = ctx.get_secret(&sk_key(&fp)).is_none() && ctx.get_secret(&cert_key(&fp)).is_none();
+
+    let stored = write_ghostkey(ctx, &fp, &cert_bytes, sk, &old_index, owner);
+    if stored.is_err() && is_new {
+        // Only what this call created. Importing again is how a half-lost key
+        // is repaired, and a failed repair must not take the other half.
+        ctx.remove_secret(&sk_key(&fp));
+        ctx.remove_secret(&cert_key(&fp));
+        let _ = permissions::remove_all(ctx, &fp);
+        let _ = save_index(ctx, &old_index);
+    }
+    stored.map(|()| fp)
+}
+
+fn write_ghostkey(
+    ctx: &mut dyn DelegateEnv,
+    fp: &str,
+    cert_bytes: &[u8],
+    sk: &SigningKey,
+    old_index: &[String],
+    owner: &SignatureRequestor,
+) -> Result<(), String> {
+    if !ctx.set_secret(&sk_key(fp), sk.as_bytes()) {
+        return Err("could not store the signing key".into());
+    }
+    if !ctx.set_secret(&cert_key(fp), cert_bytes) {
+        return Err("could not store the certificate".into());
+    }
+    if !old_index.iter().any(|f| f == fp) {
+        let index = [old_index, &[fp.to_string()]].concat();
+        if !save_index(ctx, &index) {
+            return Err("could not add the ghostkey to the list".into());
         }
-    };
-    ctx.set_secret(&cert_key(&fp), &cert_bytes);
-
-    // Store signing key (raw 32 bytes)
-    ctx.set_secret(&sk_key(&fp), sk.as_bytes());
-
-    // Update index
-    let mut index = load_index(ctx);
-    if !index.contains(&fp) {
-        index.push(fp.clone());
-        save_index(ctx, &index);
     }
-
-    // Auto-grant the full scope set to the importing requestor. The
-    // importer (typically the vault) is the user's agent for this key
-    // and gets every scope the delegate enforces, including Admin so it
-    // can manage other apps' grants on the user's behalf.
-    if !permissions::grant_full(ctx, &fp, requestor) {
-        // The key material is stored but the importer owns nothing on it.
-        // Reporting success would leave the vault listing a key it cannot
-        // export, sign with, or delete, with no indication why.
-        return GhostkeyResponse::Error {
-            message: "imported the ghostkey but could not record ownership of it".into(),
-        };
+    // The importer (typically the vault) is the user's agent for this key and
+    // gets every scope the delegate enforces, including Admin so it can manage
+    // other apps' grants on the user's behalf.
+    if !permissions::grant_full(ctx, fp, owner) {
+        return Err("could not record ownership of the ghostkey".into());
     }
-
-    GhostkeyResponse::ImportResult {
-        fingerprint: fp,
-        notary_info: info,
+    if ctx.get_secret(&sk_key(fp)).as_deref() != Some(sk.as_bytes().as_slice()) {
+        return Err("the signing key did not read back as it was written".into());
     }
+    Ok(())
 }
 
 /// Build a `GhostKeyList` containing exactly the named key, with no
@@ -293,7 +324,7 @@ fn handle_has_identity(ctx: &dyn DelegateEnv, requestor: &SignatureRequestor) ->
         .iter()
         .map(|fp| KeySlot {
             has_certificate: load_cert(ctx, fp).is_some(),
-            has_signing_key: ctx.get_secret(&sk_key(fp)).is_some(),
+            has_signing_key: has_valid_signing_key(ctx, fp),
             caller_may_read: permissions::has_scope(ctx, fp, requestor, GhostkeyScope::ReadPublic),
         })
         .collect();
@@ -394,7 +425,11 @@ fn handle_mark_backed_up(
         };
     }
 
-    ctx.set_secret(&backed_up_key(fp), b"1");
+    if !ctx.set_secret(&backed_up_key(fp), b"1") {
+        return GhostkeyResponse::Error {
+            message: format!("could not record the backup of {fp}"),
+        };
+    }
     GhostkeyResponse::BackedUpMarked {
         fingerprint: fp.to_string(),
     }
@@ -522,17 +557,28 @@ fn handle_delete(
     ctx.remove_secret(&cert_key(fp));
     ctx.remove_secret(&sk_key(fp));
     ctx.remove_secret(&label_key(fp));
-    // Grants and the backup marker are keyed by fingerprint too. Leaving them
-    // behind means a re-imported key silently inherits the grants of the key
-    // that used to hold that fingerprint, and that a deleted key still passes
-    // the scope check -- which is how an export prompt gets raised for
-    // something the vault no longer holds.
     ctx.remove_secret(&backed_up_key(fp));
-    let grants_cleared = permissions::remove_all(ctx, fp);
 
     let mut index = load_index(ctx);
     index.retain(|f| f != fp);
-    save_index(ctx, &index);
+    let unlisted = save_index(ctx, &index);
+
+    // Looked up rather than taken from `remove_secret`, which may also answer
+    // `false` for a label or backup marker that was never there. The grants are
+    // still in place here, so the caller can try again.
+    if !unlisted || ctx.get_secret(&cert_key(fp)).is_some() || ctx.get_secret(&sk_key(fp)).is_some()
+    {
+        return GhostkeyResponse::Error {
+            message: format!("could not delete every part of {fp}"),
+        };
+    }
+
+    // Grants are keyed by fingerprint too. Leaving them behind means a
+    // re-imported key silently inherits the grants of the key that used to hold
+    // that fingerprint, and that a deleted key still passes the scope check --
+    // which is how an export prompt gets raised for something the vault no
+    // longer holds.
+    let grants_cleared = permissions::remove_all(ctx, fp);
 
     if !grants_cleared {
         return GhostkeyResponse::Error {
@@ -566,7 +612,11 @@ fn handle_set_label(
         };
     }
 
-    ctx.set_secret(&label_key(fp), label.as_bytes());
+    if !ctx.set_secret(&label_key(fp), label.as_bytes()) {
+        return GhostkeyResponse::Error {
+            message: format!("could not store the label of {fp}"),
+        };
+    }
 
     GhostkeyResponse::LabelSet {
         fingerprint: fp.to_string(),
@@ -588,6 +638,7 @@ pub(crate) fn resolve_default(
     if let Some(bytes) = ctx.get_secret(DEFAULT_KEY) {
         if let Ok(fp) = String::from_utf8(bytes) {
             if load_cert(ctx, &fp).is_some()
+                && has_valid_signing_key(ctx, &fp)
                 && permissions::has_scope(ctx, &fp, requestor, GhostkeyScope::Sign)
             {
                 return Some(fp);
@@ -600,7 +651,9 @@ pub(crate) fn resolve_default(
     let mut best: Option<(String, u32)> = None;
 
     for fp in &index {
-        if !permissions::has_scope(ctx, fp, requestor, GhostkeyScope::Sign) {
+        if !permissions::has_scope(ctx, fp, requestor, GhostkeyScope::Sign)
+            || !has_valid_signing_key(ctx, fp)
+        {
             continue;
         }
         if let Some(cert) = load_cert(ctx, fp) {
@@ -635,7 +688,9 @@ pub(crate) fn signable_fingerprints_by_tier_desc(ctx: &dyn DelegateEnv) -> Vec<S
         .into_iter()
         .filter_map(|fp| {
             let cert = load_cert(ctx, &fp)?;
-            ctx.get_secret(&sk_key(&fp))?;
+            if !has_valid_signing_key(ctx, &fp) {
+                return None;
+            }
             let amount = extract_amount(&notary_info(&cert)).unwrap_or(0);
             Some((fp, amount))
         })
@@ -699,7 +754,11 @@ fn handle_set_default(
         };
     }
 
-    ctx.set_secret(DEFAULT_KEY, fingerprint.as_bytes());
+    if !ctx.set_secret(DEFAULT_KEY, fingerprint.as_bytes()) {
+        return GhostkeyResponse::Error {
+            message: format!("could not make {fingerprint} the default"),
+        };
+    }
     logging::info(&format!("Default ghostkey set to {fingerprint}"));
 
     GhostkeyResponse::DefaultKeySet {
@@ -1113,7 +1172,7 @@ fn handle_revoke_permission(
 
     // A revoke that did not land must never be reported as done: the caller
     // would believe access was withdrawn while the grant is still there.
-    if !permissions::revoke_all(ctx, fp, target) {
+    if !permissions::revoke_all(ctx, fp, target, requestor) {
         return GhostkeyResponse::Error {
             message: format!("could not revoke access to {fp}; the grant is still in place"),
         };
@@ -1168,10 +1227,8 @@ pub(crate) fn test_ghostkey(donation_amount: u32) -> (GhostkeyCertificateV1, Sig
     GhostkeyCertificateV1::new(&notary_cert, &notary_sk)
 }
 
-/// Test-only: place a ghostkey in the vault exactly the way `handle_import`
-/// does once verification has passed -- same secret-store layout, same
-/// `grant_full` for the owner -- so a seeded vault cannot drift from a real
-/// one. Returns the fingerprint.
+/// Test-only: place a ghostkey in the vault the way `handle_import` does once
+/// verification has passed. Returns the fingerprint.
 #[cfg(test)]
 pub(crate) fn seed_ghostkey(
     ctx: &mut dyn DelegateEnv,
@@ -1179,20 +1236,7 @@ pub(crate) fn seed_ghostkey(
     sk: &SigningKey,
     owner: &SignatureRequestor,
 ) -> String {
-    let fp = fingerprint(&cert.verifying_key);
-    let cert_bytes = Armorable::to_bytes(cert).expect("serialize test certificate");
-    ctx.set_secret(&cert_key(&fp), &cert_bytes);
-    ctx.set_secret(&sk_key(&fp), sk.as_bytes());
-    let mut index = load_index(ctx);
-    if !index.contains(&fp) {
-        index.push(fp.clone());
-        save_index(ctx, &index);
-    }
-    assert!(
-        permissions::grant_full(ctx, &fp, owner),
-        "seed grant failed"
-    );
-    fp
+    store_ghostkey(ctx, cert, sk, owner).expect("seed a ghostkey")
 }
 
 #[cfg(test)]
@@ -1480,5 +1524,205 @@ mod tests {
             GhostkeyResponse::VerifyResult { valid, .. } => assert!(!valid),
             _ => panic!("expected VerifyResult"),
         }
+    }
+
+    fn listed(env: &MemEnv, who: &SignatureRequestor) -> Vec<String> {
+        match handle_list(env, who) {
+            GhostkeyResponse::GhostKeyList { keys } => {
+                keys.into_iter().map(|k| k.fingerprint).collect()
+            }
+            other => panic!("expected GhostKeyList, got {other:?}"),
+        }
+    }
+
+    fn scopes_of(env: &MemEnv, fp: &str, who: &SignatureRequestor) -> Vec<GhostkeyScope> {
+        permissions::full_scope_set()
+            .into_iter()
+            .filter(|scope| permissions::has_scope(env, fp, who, *scope))
+            .collect()
+    }
+
+    fn seed(env: &mut MemEnv, tier: u32, owner: &SignatureRequestor) -> String {
+        let (cert, sk) = test_ghostkey(tier);
+        seed_ghostkey(env, &cert, &sk, owner)
+    }
+
+    #[test]
+    fn the_vaults_new_address_holds_every_right_of_the_old_one() {
+        use permissions::{new_vault, old_vault};
+        let mut env = MemEnv::new();
+        let fp = seed(&mut env, 10, &old_vault());
+
+        assert_eq!(
+            scopes_of(&env, &fp, &new_vault()),
+            scopes_of(&env, &fp, &old_vault())
+        );
+        assert_eq!(listed(&env, &new_vault()).concat(), fp);
+        assert_eq!(exportable_keys(&env, &new_vault()).len(), 1);
+        assert_eq!(
+            resolve_default(&env, &new_vault()).as_deref(),
+            Some(&fp[..])
+        );
+
+        let app = webapp(7);
+        assert!(scopes_of(&env, &fp, &app).is_empty());
+        assert!(listed(&env, &app).is_empty());
+        assert!(exportable_keys(&env, &app).is_empty());
+    }
+
+    /// The new address gets what the old one has on a key, and no more.
+    #[test]
+    fn the_new_address_gains_nothing_from_other_apps() {
+        use permissions::{new_vault, old_vault, third_party_scope_set};
+        let mut env = MemEnv::new();
+        let app = webapp(7);
+        let fp = seed(&mut env, 10, &app);
+        assert!(scopes_of(&env, &fp, &new_vault()).is_empty());
+
+        // The app that owns the key lets the vault sign with it.
+        handle_grant_permission(&mut env, &fp, &old_vault(), &app);
+        let third_party: Vec<_> = third_party_scope_set().into_iter().collect();
+        assert_eq!(scopes_of(&env, &fp, &old_vault()), third_party);
+        assert_eq!(scopes_of(&env, &fp, &new_vault()), third_party);
+
+        // And takes it back: from both, since they are the same vault.
+        handle_revoke_permission(&mut env, &fp, &old_vault(), &app);
+        assert!(scopes_of(&env, &fp, &old_vault()).is_empty());
+        assert!(scopes_of(&env, &fp, &new_vault()).is_empty());
+    }
+
+    /// Whoever forges the old address's signature must not gain keys that were
+    /// only ever imported at the new one.
+    #[test]
+    fn the_old_address_gains_nothing_from_the_new_one() {
+        use permissions::{new_vault, old_vault};
+        let mut env = MemEnv::new();
+        let fp = seed(&mut env, 10, &new_vault());
+        assert!(scopes_of(&env, &fp, &old_vault()).is_empty());
+        assert!(listed(&env, &old_vault()).is_empty());
+    }
+
+    /// How the old address's rights can end once the vault has moved.
+    #[test]
+    fn the_new_address_can_revoke_the_old_one_and_keep_its_own_rights() {
+        use permissions::{new_vault, old_vault};
+        let mut env = MemEnv::new();
+        let fp = seed(&mut env, 10, &old_vault());
+        handle_revoke_permission(&mut env, &fp, &old_vault(), &new_vault());
+        assert!(scopes_of(&env, &fp, &old_vault()).is_empty());
+        assert_eq!(scopes_of(&env, &fp, &new_vault()).len(), 5);
+    }
+
+    /// `ImportResult` makes the vault drop the
+    /// only other copy of a key that was just bought.
+    #[test]
+    fn an_import_that_does_not_land_is_an_error_and_leaves_nothing() {
+        let vault = permissions::old_vault();
+        for part in ["gk:sk:", "gk:cert:", "gk:index", "gk:perms:"] {
+            let mut env = MemEnv::new();
+            let kept = seed(&mut env, 5, &vault);
+            let (cert, sk) = test_ghostkey(10);
+            let fp = fingerprint(&cert.verifying_key);
+            env.refuse_secrets(part);
+            assert!(
+                store_ghostkey(&mut env, &cert, &sk, &vault).is_err(),
+                "{part}"
+            );
+            assert!(load_cert(&env, &fp).is_none(), "{part}");
+            assert!(env.get_secret(&sk_key(&fp)).is_none(), "{part}");
+            assert!(scopes_of(&env, &fp, &vault).is_empty(), "{part}");
+            assert_eq!(listed(&env, &vault), [kept], "{part}");
+        }
+    }
+
+    /// Importing again repairs a half-lost key, so a failed repair must leave
+    /// the half that is still there.
+    #[test]
+    fn a_failed_import_of_a_stored_key_takes_nothing_away() {
+        let vault = permissions::old_vault();
+        for part in ["gk:sk:", "gk:cert:", "gk:perms:"] {
+            let mut env = MemEnv::new();
+            let (cert, sk) = test_ghostkey(10);
+            let fp = seed_ghostkey(&mut env, &cert, &sk, &vault);
+            env.refuse_secrets(part);
+            assert!(
+                store_ghostkey(&mut env, &cert, &sk, &vault).is_err(),
+                "{part}"
+            );
+            assert_eq!(exportable_keys(&env, &vault).len(), 1, "{part}");
+            assert_eq!(listed(&env, &vault), [fp], "{part}");
+        }
+    }
+
+    #[test]
+    fn a_change_that_cannot_be_stored_is_an_error() {
+        let vault = permissions::old_vault();
+        let mut env = MemEnv::new();
+        let fp = seed(&mut env, 10, &vault);
+        env.refuse_secrets("gk:");
+        for response in [
+            handle_set_label(&mut env, &fp, "Work", &vault),
+            handle_mark_backed_up(&mut env, &fp, &vault),
+            handle_set_default(&mut env, &fp, &vault),
+            handle_delete(&mut env, &fp, &vault),
+        ] {
+            assert!(
+                matches!(response, GhostkeyResponse::Error { .. }),
+                "{response:?}"
+            );
+        }
+        // The delete kept its grants, so it can be tried again.
+        env.refuse_secrets("nothing");
+        assert!(matches!(
+            handle_delete(&mut env, &fp, &vault),
+            GhostkeyResponse::Deleted { .. }
+        ));
+        assert!(load_index(&env).is_empty());
+    }
+
+    #[test]
+    fn a_delete_that_leaves_part_of_the_key_is_an_error_and_can_be_repeated() {
+        let vault = permissions::old_vault();
+        for part in ["gk:sk:", "gk:cert:"] {
+            let mut env = MemEnv::new();
+            let fp = seed(&mut env, 10, &vault);
+            env.refuse_secrets(part);
+            let response = handle_delete(&mut env, &fp, &vault);
+            assert!(
+                matches!(response, GhostkeyResponse::Error { .. }),
+                "{part}: {response:?}"
+            );
+            env.refuse_secrets("nothing");
+            let response = handle_delete(&mut env, &fp, &vault);
+            assert!(
+                matches!(response, GhostkeyResponse::Deleted { .. }),
+                "{part}: {response:?}"
+            );
+        }
+    }
+
+    /// A key that cannot sign must not be picked over one that can.
+    #[test]
+    fn the_default_is_a_key_that_can_sign() {
+        let vault = permissions::old_vault();
+        let mut env = MemEnv::new();
+        let small = seed(&mut env, 10, &vault);
+        let large = seed(&mut env, 100, &vault);
+        handle_set_default(&mut env, &large, &vault);
+        assert_eq!(resolve_default(&env, &vault), Some(large.clone()));
+
+        env.set_secret(&sk_key(&large), &[1; 31]);
+        assert_eq!(resolve_default(&env, &vault), Some(small.clone()));
+        assert_eq!(signable_fingerprints_by_tier_desc(&env).concat(), small);
+        assert!(matches!(
+            handle_has_identity(&env, &vault),
+            GhostkeyResponse::IdentityPresence {
+                usable: 1,
+                unusable: 1
+            }
+        ));
+
+        env.remove_secret(&sk_key(&small));
+        assert_eq!(resolve_default(&env, &vault), None);
     }
 }

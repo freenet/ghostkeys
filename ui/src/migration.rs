@@ -407,6 +407,19 @@ pub(crate) fn user_message(outcome: &MigrationOutcome) -> Option<UserMessage> {
     }
 }
 
+/// The outcome as the user should hear of it.
+///
+/// At the vault's new address, every delegate from before the move holds keys
+/// that this page cannot read, also when they came across long ago. That is not
+/// news, and the page always says where to go for a missing one.
+pub(crate) fn to_show(outcome: &MigrationOutcome, at_new_address: bool) -> MigrationOutcome {
+    let mut shown = *outcome;
+    if at_new_address {
+        shown.present_but_unexportable = 0;
+    }
+    shown
+}
+
 /// Which default identity to adopt after a recovery pass.
 ///
 /// `answers` is, per predecessor that supplied keys, the identity it treated
@@ -446,7 +459,9 @@ pub(crate) fn claim_migration_run() -> bool {
 /// `already_held` is the set of fingerprints the current delegate already has,
 /// so a key present in both is neither re-imported nor reported as recovered
 /// on every startup.
-pub async fn try_migrate(already_held: Option<Vec<String>>) {
+///
+/// Returns what the sweep found, or `None` if it did not run.
+pub(crate) async fn try_migrate(already_held: Option<Vec<String>>) -> Option<MigrationOutcome> {
     if !claim_migration_run() {
         #[cfg(all(
             target_family = "wasm",
@@ -455,20 +470,23 @@ pub async fn try_migrate(already_held: Option<Vec<String>>) {
         dioxus::logger::tracing::warn!(
             "Migration sweep already ran this page load; not re-running"
         );
-        return;
+        return None;
     }
 
     #[cfg(all(
         target_family = "wasm",
         not(any(feature = "no-sync", feature = "example-data"))
     ))]
-    real::run(already_held).await;
+    return real::run(already_held).await;
 
     #[cfg(not(all(
         target_family = "wasm",
         not(any(feature = "no-sync", feature = "example-data"))
     )))]
-    let _ = already_held;
+    {
+        let _ = already_held;
+        Some(MigrationOutcome::default())
+    }
 }
 
 /// Delete `fingerprint` from every previous delegate version that holds it, so
@@ -510,13 +528,13 @@ mod real {
     use crate::components::toast::{self, ToastKind};
     use crate::migration_adapter::{self, LEGACY_DELEGATES};
 
-    pub(super) async fn run(already_held: Option<Vec<String>>) {
+    pub(super) async fn run(already_held: Option<Vec<String>>) -> Option<MigrationOutcome> {
         if LEGACY_DELEGATES.is_empty() {
             // Not reachable in a normal build -- `build.rs` fails rather than
             // emit an empty table -- but if it ever were, silence would mean
             // migration had turned itself off with no signal anywhere.
             warn!("No legacy delegates compiled in; skipping the recovery sweep");
-            return;
+            return None;
         }
 
         info!(
@@ -544,6 +562,7 @@ mod real {
             report.predecessors.len()
         );
         report_outcome(&outcome);
+        Some(outcome)
     }
 
     fn report_outcome(outcome: &MigrationOutcome) {
@@ -583,7 +602,8 @@ mod real {
         // Rendering only. The decision lives in `super::user_message`, where a
         // test can reach it -- deleting a branch from this function used to
         // pass the whole suite.
-        let Some(message) = super::user_message(outcome) else {
+        let shown = super::to_show(outcome, crate::vault_move::at_new_address());
+        let Some(message) = super::user_message(&shown) else {
             return;
         };
 
@@ -880,6 +900,21 @@ mod tests {
             ..MigrationOutcome::default()
         };
         assert_eq!(user_message(&outcome), Some(UserMessage::PresentButSilent));
+    }
+
+    #[test]
+    fn unreadable_keys_are_not_news_at_the_new_address() {
+        let mut outcome = MigrationOutcome {
+            present_but_unexportable: 3,
+            ..MigrationOutcome::default()
+        };
+        assert_eq!(user_message(&to_show(&outcome, true)), None);
+        assert!(user_message(&to_show(&outcome, false)).is_some());
+        outcome.failed_imports = 1;
+        assert_eq!(
+            user_message(&to_show(&outcome, true)),
+            Some(UserMessage::FailedImports(1))
+        );
     }
 
     #[test]

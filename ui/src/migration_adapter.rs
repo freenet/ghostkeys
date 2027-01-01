@@ -26,14 +26,6 @@
 //! supported pattern, not a fork: the crate's docs say the app owns transport
 //! and classification of its own delegate protocol.
 //!
-//! # This is a UI-side adoption — the delegate WASM does NOT change
-//!
-//! Nothing here is reachable from `delegates/ghostkey-delegate`. The delegate
-//! WASM must remain byte-identical to the PR-A baseline
-//! (`0d0e2043c5242953b6e8705179ca6847f1d83fce8e23a4ae314118d9b22ffd62`), so
-//! that the stdlib bump and this adoption cross ONE re-key together; the pin
-//! test in `migration_registry_pin.rs` enforces it.
-//!
 //! # freenet-migrate#19 override, stated plainly
 //!
 //! The crate's recommended semantics treat a fetch timeout as clean
@@ -880,7 +872,7 @@ mod tests {
             assert!(import_refusal_is_permanent(msg), "{msg} is stable");
         }
         for msg in [
-            "imported the ghostkey but could not record ownership of it",
+            "could not record ownership of the ghostkey",
             "serialize certificate: out of memory",
             "some wording a future delegate might use",
             "",

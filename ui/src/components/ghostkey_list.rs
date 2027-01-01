@@ -891,6 +891,8 @@ pub fn GhostKeyList() -> Element {
                 }
             }
 
+            crate::vault_move::MovedBanner {}
+
             if let Some(target) = return_to.as_ref() {
                 div {
                     class: "return-banner",
@@ -1028,6 +1030,7 @@ pub fn GhostKeyList() -> Element {
                     }
                 }
             }
+            crate::vault_move::OldAddressHint {}
 
             div {
                 class: "sr-only backup-live-region",
@@ -1663,7 +1666,11 @@ fn GhostKeyCard(info: GhostKeyInfo, index: usize) -> Element {
                             id: "delete-confirm-prompt-{info.fingerprint}",
                             class: "confirm-prompt",
                             role: "alert",
-                            "Delete this identity?"
+                            if crate::vault_move::at_new_address() {
+                                "Delete this identity? A copy from before the vault moved can only be deleted at the vault's old address."
+                            } else {
+                                "Delete this identity?"
+                            }
                         }
                         button {
                             r#type: "button",

@@ -92,6 +92,9 @@ pub struct MemEnv {
     /// Makes the next `set_secret` fail, so the fail-closed paths around
     /// dropped secret writes (prompt ids, grants, revokes) are reachable.
     fail_next_secret_write: bool,
+    /// Makes every `set_secret` and `remove_secret` whose key starts with this
+    /// fail.
+    refuse_secrets: Option<Vec<u8>>,
 }
 
 #[cfg(test)]
@@ -103,6 +106,15 @@ impl MemEnv {
     /// Arrange for the next `context_write` to fail.
     pub fn fail_next_context_write(&mut self) {
         self.fail_next_context_write = true;
+    }
+
+    /// Refuse to store or remove any secret whose key starts with `prefix`.
+    pub fn refuse_secrets(&mut self, prefix: &str) {
+        self.refuse_secrets = Some(prefix.as_bytes().to_vec());
+    }
+
+    fn refuses(&self, key: &[u8]) -> bool {
+        (self.refuse_secrets.as_ref()).is_some_and(|prefix| key.starts_with(prefix))
     }
 
     /// Arrange for the next `set_secret` to fail.
@@ -121,11 +133,17 @@ impl DelegateEnv for MemEnv {
         if std::mem::take(&mut self.fail_next_secret_write) {
             return false;
         }
+        if self.refuses(key) {
+            return false;
+        }
         self.secrets.insert(key.to_vec(), value.to_vec());
         true
     }
 
     fn remove_secret(&mut self, key: &[u8]) -> bool {
+        if self.refuses(key) {
+            return false;
+        }
         self.secrets.remove(key);
         true
     }

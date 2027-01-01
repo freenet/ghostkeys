@@ -25,6 +25,7 @@ mod migration_differential;
 /// baseline. Not compiled into the vault.
 #[cfg(test)]
 mod migration_registry_pin;
+mod vault_move;
 
 use dioxus::prelude::*;
 
@@ -71,6 +72,7 @@ fn App() -> Element {
                 if pending_import.is_some() {
                     auto_import::warn_not_imported();
                 }
+                vault_move::sweep_ended(pending_import.is_none(), false, None);
                 return;
             }
 
@@ -84,12 +86,15 @@ fn App() -> Element {
             // It exists nowhere else, and the sweep can take seconds per
             // legacy entry on a slow node -- there is no reason to make the
             // one irreplaceable key wait behind it.
-            if let Some(pending) = pending_import {
-                auto_import::import(pending).await;
-            }
+            let imported = match pending_import {
+                Some(pending) => auto_import::import(pending).await,
+                None => true,
+            };
 
             // Recover ghostkeys stranded under previous delegate versions.
-            migration::try_migrate(held).await;
+            let listed = held.is_some();
+            let outcome = migration::try_migrate(held).await;
+            vault_move::sweep_ended(imported, listed, outcome.as_ref());
 
             // Re-check after the sweep: it can import keys, and a half-lost
             // identity recovered from a legacy delegate changes the count.

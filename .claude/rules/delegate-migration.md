@@ -14,6 +14,8 @@ Without a migration entry, **users lose all stored ghostkeys**.
   source change there is a change here too. Test-only code is not in the
   WASM; for anything else, assume a re-key unless `check-migration` and
   `pointer-freshness` (which compare the built hash) say otherwise
+- `published-contract/contract-id.txt` and `contract-id-pq.txt` -- compiled in:
+  they say which two addresses are the vault
 - `Cargo.toml` (dependency version changes)
 - `Cargo.lock` (transitive dependency changes)
 - `rust-toolchain.toml` -- a different rustc emits different WASM bytes
@@ -100,6 +102,10 @@ your checkout protects nobody.
 ```bash
 cargo make publish-ghostkeys
 ```
+
+That is the vault's old address. Its new one has `cargo make
+publish-ghostkeys-pq`, with the same checks in the same order;
+`docs/vault-address-move.md` says when to use which.
 
 This builds the delegate, runs `preflight-migration`, builds the UI,
 compresses and signs the webapp, runs `check-migration`, records the hash on

@@ -150,7 +150,7 @@ impl MockNode {
             // The real handler checks only the grant write and answers an
             // explicit error when it fails.
             return Ok(GhostkeyResponse::Error {
-                message: "imported the ghostkey but could not record ownership of it".into(),
+                message: "could not record ownership of the ghostkey".into(),
             });
         }
         Ok(GhostkeyResponse::ImportResult {

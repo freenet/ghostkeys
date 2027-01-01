@@ -1165,6 +1165,36 @@ check('a quick "Download again" is held until the shell will accept it',
   (await page.evaluate(() => window.downloads.length)) === 2 && gap >= 1500, `${gap} ms`);
 
 
+// --- The vault's move to another address (docs/vault-address-move.md) -----
+const address = (url) => new URL(url).pathname;
+await page.goto(VAULT_URL, { waitUntil: 'networkidle' });
+await page.waitForSelector('.identity-card', { timeout: 20000 });
+check('before the move, the old address says nothing of it',
+  (await page.locator('#vault-moved, #old-address-hint').count()) === 0);
+
+const mover = await browser.newPage();
+mover.on('pageerror', (e) => consoleErrors.push(`pageerror: ${e.message}`));
+await mover.goto(`${VAULT_URL}#moved`, { waitUntil: 'networkidle' });
+const toNew = mover.locator('#vault-moved a');
+await toNew.waitFor({ timeout: 20000 });
+check('after the move, the old address links to the new one and still lists identities',
+  (await toNew.getAttribute('href')) === address(process.env.NEW_VAULT_URL)
+    && (await mover.locator('.identity-card').count()) > 0,
+  await toNew.getAttribute('href'));
+
+await mover.goto(process.env.NEW_VAULT_URL, { waitUntil: 'networkidle' });
+await mover.waitForSelector('.identity-card', { timeout: 20000 });
+const toOld = mover.locator('#old-address-hint a');
+check('the new address links back to the old one',
+  (await toOld.count()) === 1
+    && (await toOld.getAttribute('href')) === address(VAULT_URL)
+    && (await mover.locator('#vault-moved').count()) === 0);
+await mover.locator('.action-delete').first().click();
+check('the new address says that an older copy stays when an identity is deleted',
+  /can only be deleted at the vault's old address/.test(
+    await mover.locator('.confirm-prompt').first().textContent()));
+await mover.close();
+
 // --- The console must be clean -------------------------------------------
 check('browser console has no errors', consoleErrors.length === 0, consoleErrors.slice(0, 3).join(' | '));
 
