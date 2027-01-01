@@ -73,9 +73,9 @@ app_id = "ghostkeys.ghostkey-delegate"
 # fails the build rather than warning when an absolute path leaks in.
 wasm_path = "target/wasm32-unknown-unknown/release/ghostkey_delegate.wasm"
 pointer_key = "HYBCmCSGKjr4jUUoTzivZ48UynjLscwA3nvnpKQAwi3a"
-version = 1
-code_hash = "0d0e2043c5242953b6e8705179ca6847f1d83fce8e23a4ae314118d9b22ffd62"
-state = "000000010d0e2043c5242953b6e8705179ca6847f1d83fce8e23a4ae314118d9b22ffd62cda2a020751f31c3a09fb162dd31841c72db664932202bde6f8908bd82d5134dd15d62a6bb2d8bfa5400297e95a9133219e3a1eacee584b7763047a75e19ac06"
+version = 2
+code_hash = "48d3c4c7e95144de005aa881411bcc644ec131f65b052026929e8d98bdd8fb2b"
+state = "0000000248d3c4c7e95144de005aa881411bcc644ec131f65b052026929e8d98bdd8fb2baaaf52bb5e4d82c9cad5b6c9715b59b01fbda8a1b8d64a46bd6e4b46581ccf41752127c5a0c4bbce7b65165904cc904fcb8ee8ad811edac9bd23f8194a464a0e"
 # SCOPE, and ghostkeys is the app where it matters most. Resolving this pointer
 # tells you the delegate's current key. It does NOT tell you a user's ghost
 # keys came with it: secrets move only when the ghostkeys vault UI has run on

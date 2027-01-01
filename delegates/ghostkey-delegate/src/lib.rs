@@ -875,11 +875,9 @@ fn request_any_access(
 ) -> Result<Vec<OutboundDelegateMsg>, DelegateError> {
     use freenet_stdlib::prelude::{ClientResponse, UserInputRequest};
 
-    // Snapshot the user's ghostkeys so the prompt buttons match the
-    // pending state. Loading the index is the same operation handle_list
-    // performs; we avoid taking a dependency on handlers here by
-    // inlining the secret-store lookup the same way handlers does.
-    let fingerprints = handlers::load_index(ctx);
+    // Ranked and signable-only, as for `SignWithDefault`: the picker has room
+    // for a few keys, and one that cannot sign is no use to the app.
+    let fingerprints = handlers::signable_fingerprints_by_tier_desc(ctx);
 
     if fingerprints.is_empty() {
         // No keys to offer -- short-circuit to NoIdentityAvailable
@@ -1511,6 +1509,56 @@ mod tests {
     fn vault_with_one_key(env: &mut MemEnv, vault: &SignatureRequestor) -> String {
         let (cert, sk) = handlers::test_ghostkey(100);
         handlers::seed_ghostkey(env, &cert, &sk, vault)
+    }
+
+    /// The picker has room for nine keys, and used to fill up in import order.
+    #[test]
+    fn the_any_access_picker_offers_the_best_keys_that_can_sign() {
+        let mut env = MemEnv::new();
+        let vault = webapp(0x01);
+        let mut fps = Vec::new();
+        for tier in 1..=11 {
+            let (cert, sk) = handlers::test_ghostkey(tier);
+            fps.push(handlers::seed_ghostkey(&mut env, &cert, &sk, &vault));
+        }
+        let broken = fps.pop().unwrap();
+        env.remove_secret(format!("gk:sk:{broken}").as_bytes());
+
+        let msgs = dispatch_in(&mut env, &GhostkeyRequest::RequestAnyAccess, &webapp(0x02));
+        let (_, prompt) = only_prompt(&msgs);
+        assert!(!prompt.contains(&broken), "{prompt}");
+        assert!(prompt.contains(&format!("1. {}", fps[9])), "{prompt}");
+        assert!(!prompt.contains(&fps[0]), "{prompt}");
+    }
+
+    /// A vault at the new address still has to ask before it copies a key, and
+    /// an app that is neither address gets nothing.
+    #[test]
+    fn the_vaults_new_address_can_export_with_the_users_consent() {
+        let mut env = MemEnv::new();
+        vault_with_one_key(&mut env, &permissions::old_vault());
+        let new_vault = permissions::new_vault();
+
+        let (id, _) = only_prompt(&dispatch_in(
+            &mut env,
+            &GhostkeyRequest::ExportAllGhostKeys,
+            &new_vault,
+        ));
+        let msgs = answer_as(&mut env, &new_vault, id, b"Allow").unwrap();
+        assert!(matches!(
+            only_response(&msgs),
+            GhostkeyResponse::ExportAllResult { keys } if keys.len() == 1
+        ));
+
+        let msgs = dispatch_in(
+            &mut env,
+            &GhostkeyRequest::ExportAllGhostKeys,
+            &webapp(0x02),
+        );
+        assert!(matches!(
+            only_response(&msgs),
+            GhostkeyResponse::ExportAllResult { keys } if keys.is_empty()
+        ));
     }
 
     /// Regression: a stored `Export` grant used to be sufficient authority to

@@ -32,11 +32,9 @@ const REGISTRY_TOML: &str = include_str!("../../legacy_delegates.toml");
 /// The build script's own source, for the source pin below.
 const BUILD_RS: &str = include_str!("../build.rs");
 
-/// BLAKE3 of the delegate WASM that PR A (ghostkeys#33, stdlib 0.6→0.8)
-/// produced, via the canonical path-remapped build. This PR — the
-/// `freenet-migrate` adoption — is UI-side only and MUST NOT move the
-/// delegate key: the stdlib bump and the crate adoption are designed to cross
-/// exactly ONE re-key, together, at the next publish.
+/// BLAKE3 of the delegate WASM that this source builds, with the canonical
+/// path-remapped build. This one is the re-key that gives the vault's
+/// post-quantum address its rights (docs/vault-address-move.md).
 ///
 /// If you changed the delegate deliberately (source, a dependency the
 /// delegate links, rust-toolchain), update this constant IN THE SAME PR and
@@ -44,7 +42,7 @@ const BUILD_RS: &str = include_str!("../build.rs");
 /// users either way, but an unnoticed re-key here means shipping TWO
 /// migrations where one was planned.
 const EXPECTED_DELEGATE_CODE_HASH: &str =
-    "0d0e2043c5242953b6e8705179ca6847f1d83fce8e23a4ae314118d9b22ffd62";
+    "48d3c4c7e95144de005aa881411bcc644ec131f65b052026929e8d98bdd8fb2b";
 
 /// Extract `(delegate_key, code_hash)` pairs by walking the file line by
 /// line, tolerantly: any `key = "value"` spacing, comments skipped. Tolerance
@@ -182,7 +180,7 @@ fn registry_entries_are_internally_consistent() {
     }
 }
 
-/// The delegate WASM must be byte-identical to the PR-A baseline.
+/// The delegate WASM must be byte-identical to the recorded baseline.
 ///
 /// Reads the artifact the canonical build script produces. If it is missing,
 /// this FAILS rather than skipping — a guard that silently skips is a guard
