@@ -864,9 +864,15 @@ fn reported_default(result: Result<GhostkeyResponse, DelegateCallError>) -> Opti
     }
 }
 
+/// How many times Set Default has been pressed, so that an overtaken press can
+/// tell. See `set_default_identity`.
+static SET_DEFAULT_PRESSES: GlobalSignal<u64> = GlobalSignal::new(|| 0);
+
 /// Make an identity the default, showing it as such only once the delegate
 /// says it is.
 fn set_default_identity(fingerprint: String) {
+    *SET_DEFAULT_PRESSES.write() += 1;
+    let press = *SET_DEFAULT_PRESSES.peek();
     // Not `spawn`: a task cancelled with its card could not report a failure.
     spawn_forever(async move {
         let result = crate::api::delegate::send_request(GhostkeyRequest::SetDefaultKey {
@@ -877,7 +883,26 @@ fn set_default_identity(fingerprint: String) {
             toast::show(message, ToastKind::Error);
             return;
         }
-        *DEFAULT_KEY.write() = Some(fingerprint.clone());
+        // The delegate stores the choice even for an identity that has lost its
+        // signing key, but then goes on using another. Ask which it will use;
+        // if it does not say, its confirmation stands.
+        let result = crate::api::delegate::send_request(GhostkeyRequest::GetDefaultKey).await;
+        let default = reported_default(result).unwrap_or_else(|| Some(fingerprint.clone()));
+        let in_use = default.as_ref() == Some(&fingerprint);
+        *DEFAULT_KEY.write() = default;
+        if !in_use {
+            // Unless a later press changed it again, which reports for itself.
+            if *SET_DEFAULT_PRESSES.peek() == press {
+                toast::show(
+                    format!(
+                        "{fingerprint} is not the default: the vault cannot use it, \
+                         most likely because its private key is gone"
+                    ),
+                    ToastKind::Error,
+                );
+            }
+            return;
+        }
         announce_vault_status(format!("Identity {fingerprint} set as default."));
         focus_if_still_on_any_or_body(
             &[&format!("set-default-btn-{fingerprint}")],
@@ -887,7 +912,7 @@ fn set_default_identity(fingerprint: String) {
 }
 
 /// What to tell the user about the reply to Set Default, or `None` if the
-/// delegate confirmed that this identity is now the default.
+/// delegate confirmed that it stored this identity as the default.
 fn set_default_failure(
     fingerprint: &str,
     result: Result<GhostkeyResponse, DelegateCallError>,

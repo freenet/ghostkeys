@@ -476,6 +476,8 @@ await page.waitForFunction(
 check('Set Default moves focus to Sign button and announces default change',
   (await page.evaluate(() => document.activeElement?.id)) === 'sign-btn-7bNq2Wft'
   && /set as default/i.test(await vaultStatusLive.innerText()));
+check('Set Default moves the badge to that identity and no other',
+  (await page.locator('.identity-card', { has: page.locator('.default-badge') }).locator('code').allInnerTexts()).join() === '7bNq2Wft');
 
 // Delete confirmation prompt exposes alert role, aria-describedby, contextual Yes/No labels, and moves/restores focus on No click and Escape.
 await card3x.locator('button.action-delete').click();
@@ -987,6 +989,19 @@ const defaultBecomes = async (fp) => {
   await cardFor(fp).locator('.default-badge').waitFor({ timeout: 5000 }).catch(() => {});
   return (await defaultShown()) === fp;
 };
+// The delegate stores this choice but resolves the default to a key that can sign.
+await page.goto(`${VAULT_URL}#lost-key`, { waitUntil: 'networkidle' });
+await page.reload({ waitUntil: 'networkidle' });
+await page.waitForSelector('.identity-card', { timeout: 20000 });
+await defaultBecomes('3xKm9Rvp');
+await cardFor('Hv5sRe8x').locator('button', { hasText: /^Set Default$/ }).click();
+check('Set Default on an identity that cannot sign says it is not the default',
+  await eventually(page.getByText('Hv5sRe8x is not the default').waitFor({ timeout: 5000 })));
+check('Set Default on an identity that cannot sign leaves the badge on the one in use',
+  (await defaultShown()) === '3xKm9Rvp', await defaultShown());
+check('Set Default on an identity that cannot sign is not announced as done',
+  !/set as default/i.test(await removalStatus.innerText()));
+
 await page.goto(`${VAULT_URL}#refuse-default`, { waitUntil: 'networkidle' });
 await page.reload({ waitUntil: 'networkidle' });
 await page.waitForSelector('.identity-card', { timeout: 20000 });

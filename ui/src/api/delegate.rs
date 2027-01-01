@@ -784,8 +784,9 @@ pub async fn send_request(request: GhostkeyRequest) -> Result<GhostkeyResponse, 
             }
             Ok(GhostkeyResponse::DefaultKeySet { fingerprint })
         }
-        // Resolved as the real delegate does: the user's choice while it is
-        // still held, else the highest tier.
+        // Resolved as the real delegate does: the user's choice while it can
+        // still sign, else the highest tier that can. Opening the page with
+        // `#lost-key` makes one fixture key unable to.
         GhostkeyRequest::GetDefaultKey => {
             let keys =
                 dioxus::prelude::ReadableExt::peek(&crate::components::ghostkey_list::GHOSTKEYS);
@@ -795,15 +796,19 @@ pub async fn send_request(request: GhostkeyRequest) -> Result<GhostkeyResponse, 
                     .and_then(|amount| amount.parse::<u32>().ok())
                     .unwrap_or(0)
             };
+            let can_sign = |k: &&ghostkey_common::GhostKeyInfo| {
+                !(k.fingerprint == "Hv5sRe8x" && stub_page_hash_is("#lost-key"))
+            };
             let chosen = STUB_DEFAULT.lock().ok().and_then(|chosen| chosen.clone());
             Ok(GhostkeyResponse::DefaultKeyResult {
                 fingerprint: chosen
-                    .filter(|fp| keys.iter().any(|k| &k.fingerprint == fp))
+                    .filter(|fp| keys.iter().filter(can_sign).any(|k| &k.fingerprint == fp))
                     .or_else(|| {
                         // `max_by_key` keeps the last of equals; the delegate
                         // keeps the first.
                         keys.iter()
                             .rev()
+                            .filter(can_sign)
                             .max_by_key(tier)
                             .map(|k| k.fingerprint.clone())
                     }),
