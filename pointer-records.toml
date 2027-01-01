@@ -74,8 +74,8 @@ app_id = "ghostkeys.ghostkey-delegate"
 wasm_path = "target/wasm32-unknown-unknown/release/ghostkey_delegate.wasm"
 pointer_key = "HYBCmCSGKjr4jUUoTzivZ48UynjLscwA3nvnpKQAwi3a"
 version = 2
-code_hash = "48d3c4c7e95144de005aa881411bcc644ec131f65b052026929e8d98bdd8fb2b"
-state = "0000000248d3c4c7e95144de005aa881411bcc644ec131f65b052026929e8d98bdd8fb2baaaf52bb5e4d82c9cad5b6c9715b59b01fbda8a1b8d64a46bd6e4b46581ccf41752127c5a0c4bbce7b65165904cc904fcb8ee8ad811edac9bd23f8194a464a0e"
+code_hash = "084aad918fa5cbc4e874fa9cf4894406cd0cd77aa82a31757ad7aeecba8723ee"
+state = "00000002084aad918fa5cbc4e874fa9cf4894406cd0cd77aa82a31757ad7aeecba8723ee69df9eb830b8b49611affaa081c8abc9c4a16170c58ad3d4a925464b98a903940f1ce7025c8d0baae48a2fc4721d9691bf0db1ce80230a2af6e1e338da87ac05"
 # SCOPE, and ghostkeys is the app where it matters most. Resolving this pointer
 # tells you the delegate's current key. It does NOT tell you a user's ghost
 # keys came with it: secrets move only when the ghostkeys vault UI has run on

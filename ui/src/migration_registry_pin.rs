@@ -42,7 +42,7 @@ const BUILD_RS: &str = include_str!("../build.rs");
 /// users either way, but an unnoticed re-key here means shipping TWO
 /// migrations where one was planned.
 const EXPECTED_DELEGATE_CODE_HASH: &str =
-    "48d3c4c7e95144de005aa881411bcc644ec131f65b052026929e8d98bdd8fb2b";
+    "084aad918fa5cbc4e874fa9cf4894406cd0cd77aa82a31757ad7aeecba8723ee";
 
 /// Extract `(delegate_key, code_hash)` pairs by walking the file line by
 /// line, tolerantly: any `key = "value"` spacing, comments skipped. Tolerance

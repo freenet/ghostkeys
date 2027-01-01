@@ -42,6 +42,8 @@ cp -r "$BUNDLE"/* "$SERVE_ROOT$CONTRACT_PATH/"
 NEW_PATH="/v1/contract/web/$(cat published-contract/contract-id-pq.txt)"
 echo "==> Building UI for the post-quantum address"
 (cd ui && dx build --release --features example-data,no-sync --base-path "${NEW_PATH#/}" >/dev/null)
+# The page would also work with assets from the old path, which is served here.
+bash scripts/check-bundle-address.sh "${NEW_PATH##*/}"
 mkdir -p "$SERVE_ROOT$NEW_PATH"
 cp -r "$BUNDLE"/* "$SERVE_ROOT$NEW_PATH/"
 

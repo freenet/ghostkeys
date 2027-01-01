@@ -21,7 +21,8 @@ pub(crate) enum Address {
 
 impl Address {
     fn of_path(path: &str) -> Option<Self> {
-        let id = path.strip_prefix("/v1/contract/web/")?.split('/').next()?;
+        // The gateway serves both `/v1/` and `/v2/`.
+        let id = path.split_once("/contract/web/")?.1.split('/').next()?;
         [Self::Old, Self::New].into_iter().find(|a| a.id() == id)
     }
 
@@ -70,20 +71,27 @@ enum Carry {
     Running,
     Done,
     Incomplete,
+    /// A key that was just bought is still only in this page's address.
+    NotImported,
 }
 
 static CARRY: GlobalSignal<Carry> = GlobalSignal::new(|| Carry::Running);
 
-/// Record how the recovery sweep ended. `listed` is whether the current
-/// delegate could be listed before it: without that, the sweep does not count
-/// the imports that fail.
-pub(crate) fn sweep_ended(listed: bool, outcome: Option<&MigrationOutcome>) {
-    *CARRY.write() = carry(listed, outcome);
+/// Record how the startup ended. `imported` is false if a key in the page's
+/// address did not land. `listed` is whether the current delegate could be
+/// listed before the sweep: without that, the sweep does not count the imports
+/// that fail.
+pub(crate) fn sweep_ended(imported: bool, listed: bool, outcome: Option<&MigrationOutcome>) {
+    *CARRY.write() = carry(imported, listed, outcome);
 }
 
-fn carry(listed: bool, outcome: Option<&MigrationOutcome>) -> Carry {
+/// Stricter than `user_message`, which keeps quiet about a delegate that did not
+/// answer. That is no news on an ordinary visit, but here the user is about to
+/// leave, and a node since 0.2.137 does answer for a delegate it does not have.
+fn carry(imported: bool, listed: bool, outcome: Option<&MigrationOutcome>) -> Carry {
     match outcome {
-        Some(outcome) if listed && user_message(outcome).is_none() => Carry::Done,
+        _ if !imported => Carry::NotImported,
+        Some(o) if listed && o.undetermined == 0 && user_message(o).is_none() => Carry::Done,
         _ => Carry::Incomplete,
     }
 }
@@ -112,6 +120,12 @@ pub(crate) fn MovedBanner() -> Element {
             "The vault has a new address, but some identities may not have come across. \
              Reload this page to try again, and allow the copy if your node asks.",
             Some("Open the new address anyway"),
+        ),
+        // No link: leaving would lose the key.
+        Carry::NotImported => (
+            "The vault has a new address, but your new identity is not saved yet. \
+             Reload this page to try again before you leave it.",
+            None,
         ),
     };
     rsx! {
@@ -151,6 +165,8 @@ mod tests {
     fn the_page_knows_which_address_it_is_at() {
         for address in [Address::Old, Address::New] {
             assert_eq!(Address::of_path(&address.href()), Some(address));
+            let v2 = address.href().replace("/v1/", "/v2/");
+            assert_eq!(Address::of_path(&v2), Some(address));
         }
         assert_ne!(Address::Old.href(), Address::New.href());
         for other in [
@@ -168,13 +184,19 @@ mod tests {
     fn only_a_clean_sweep_counts_as_carried() {
         let clean = MigrationOutcome {
             recovered: 2,
-            undetermined: 9,
+            not_registered: 9,
             ..MigrationOutcome::default()
         };
-        assert_eq!(carry(true, Some(&clean)), Carry::Done);
-        assert_eq!(carry(false, Some(&clean)), Carry::Incomplete);
-        assert_eq!(carry(true, None), Carry::Incomplete);
+        assert_eq!(carry(true, true, Some(&clean)), Carry::Done);
+        assert_eq!(carry(true, false, Some(&clean)), Carry::Incomplete);
+        assert_eq!(carry(true, true, None), Carry::Incomplete);
+        assert_eq!(carry(false, true, Some(&clean)), Carry::NotImported);
+        assert_eq!(carry(false, false, None), Carry::NotImported);
         for bad in [
+            MigrationOutcome {
+                undetermined: 1,
+                ..clean
+            },
             MigrationOutcome {
                 failed_imports: 1,
                 ..clean
@@ -192,7 +214,7 @@ mod tests {
                 ..clean
             },
         ] {
-            assert_eq!(carry(true, Some(&bad)), Carry::Incomplete, "{bad:?}");
+            assert_eq!(carry(true, true, Some(&bad)), Carry::Incomplete, "{bad:?}");
         }
     }
 }

@@ -872,7 +872,7 @@ mod tests {
             assert!(import_refusal_is_permanent(msg), "{msg} is stable");
         }
         for msg in [
-            "imported the ghostkey but could not record ownership of it",
+            "could not record ownership of the ghostkey",
             "serialize certificate: out of memory",
             "some wording a future delegate might use",
             "",

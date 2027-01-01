@@ -224,7 +224,7 @@ fn store_ghostkey(
     let cert_bytes =
         Armorable::to_bytes(cert).map_err(|e| format!("serialize certificate: {e}"))?;
     let old_index = load_index(ctx);
-    let is_new = !old_index.contains(&fp);
+    let is_new = ctx.get_secret(&sk_key(&fp)).is_none() && ctx.get_secret(&cert_key(&fp)).is_none();
 
     let stored = write_ghostkey(ctx, &fp, &cert_bytes, sk, &old_index, owner);
     if stored.is_err() && is_new {
@@ -1678,6 +1678,27 @@ mod tests {
             GhostkeyResponse::Deleted { .. }
         ));
         assert!(load_index(&env).is_empty());
+    }
+
+    #[test]
+    fn a_delete_that_leaves_part_of_the_key_is_an_error_and_can_be_repeated() {
+        let vault = permissions::old_vault();
+        for part in ["gk:sk:", "gk:cert:"] {
+            let mut env = MemEnv::new();
+            let fp = seed(&mut env, 10, &vault);
+            env.refuse_secrets(part);
+            let response = handle_delete(&mut env, &fp, &vault);
+            assert!(
+                matches!(response, GhostkeyResponse::Error { .. }),
+                "{part}: {response:?}"
+            );
+            env.refuse_secrets("nothing");
+            let response = handle_delete(&mut env, &fp, &vault);
+            assert!(
+                matches!(response, GhostkeyResponse::Deleted { .. }),
+                "{part}: {response:?}"
+            );
+        }
     }
 
     /// A key that cannot sign must not be picked over one that can.
